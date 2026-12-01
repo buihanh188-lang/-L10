@@ -45,6 +45,9 @@ import {
   auth,
   deleteAttemptFromCloud,
   ensureAnonymousStudentSession,
+  fetchActivitiesCreatedRange,
+  fetchActivitiesTimestampFallback,
+  fetchAttemptsCreatedRange,
   fetchAttemptsTimestampFallback,
   fetchCloudDataOnce,
   fetchOlderActivitiesPage,
@@ -55,6 +58,7 @@ import {
   isTeacherFirebaseUser,
   isVerifiedFirebaseUser,
   mirrorRecordsToFirestoreAsTeacher,
+  resetOlderCursor,
   resetPaginationCursors,
   sanitizeFirestoreId,
   signInWithGooglePopup,
@@ -268,10 +272,45 @@ class ApiService {
   private hasMoreAttempts = false;
   private hasMoreActivities = false;
   private attemptsHistoryComplete = false;
+  private activitiesHistoryComplete = false;
   private loadingOlderAttempts = false;
   private loadingOlderActivities = false;
   private autoBackfillScheduled = false;
+  private autoActivitiesBackfillScheduled = false;
+  private olderAttemptCursorNeedsTimestamp = false;
+  private olderActivityCursorNeedsTimestamp = false;
+  private pendingAttemptsGap: { afterMs: number; beforeMs: number } | null = null;
+  private pendingActivitiesGap: { afterMs: number; beforeMs: number } | null = null;
+  private fillingAttemptsGap = false;
+  private fillingActivitiesGap = false;
+  private legacyAttemptsSweepDone = false;
+  private legacyActivitiesSweepDone = false;
+  private sweepingLegacyAttempts = false;
+  private sweepingLegacyActivities = false;
+  private mirroringTeacherLocalAttempts = false;
+  private mirroringTeacherLocalActivities = false;
+  private flushingPendingAttempts = false;
+  private flushingPendingActivities = false;
+  private sessionFailedMirrorAttemptIds = new Set<string>();
+  private sessionFailedMirrorActivityIds = new Set<string>();
+  private autoBackfillRetryAfterByDomain: Record<'attempts' | 'activities', number> = {
+    attempts: 0,
+    activities: 0,
+  };
+  private gapRetryAfterByDomain: Record<'attempts' | 'activities', number> = {
+    attempts: 0,
+    activities: 0,
+  };
+  private legacySweepRetryAfterByDomain: Record<'attempts' | 'activities', number> = {
+    attempts: 0,
+    activities: 0,
+  };
+  private mirrorRetryAfterByDomain: Record<'attempts' | 'activities', number> = {
+    attempts: 0,
+    activities: 0,
+  };
   private lastManualRefreshAt = 0;
+  private idbInitialHydrated = false;
   private idbHydrated = false;
   private idbHydratePromise: Promise<void> | null = null;
   private collectionErrors: { attempts?: string; students?: string; activities?: string } = {};
@@ -530,10 +569,43 @@ class ApiService {
           this.hasMoreAttempts = Boolean(meta.hasMoreAttempts);
           this.hasMoreActivities = Boolean(meta.hasMoreActivities);
           this.attemptsHistoryComplete = Boolean(meta.attemptsHistoryComplete);
+          if (typeof meta.activitiesHistoryComplete === 'boolean') {
+            this.activitiesHistoryComplete = meta.activitiesHistoryComplete;
+          } else {
+            this.activitiesHistoryComplete =
+              this.cloudActivities.length < 200 && !Boolean(meta.hasMoreActivities);
+          }
+          this.legacyAttemptsSweepDone = Boolean(meta.legacyAttemptsSweepDone);
+          this.legacyActivitiesSweepDone = Boolean(meta.legacyActivitiesSweepDone);
+          if (
+            meta.pendingAttemptsGap &&
+            typeof meta.pendingAttemptsGap.afterMs === 'number' &&
+            typeof meta.pendingAttemptsGap.beforeMs === 'number'
+          ) {
+            this.pendingAttemptsGap = meta.pendingAttemptsGap;
+          }
+          if (
+            meta.pendingActivitiesGap &&
+            typeof meta.pendingActivitiesGap.afterMs === 'number' &&
+            typeof meta.pendingActivitiesGap.beforeMs === 'number'
+          ) {
+            this.pendingActivitiesGap = meta.pendingActivitiesGap;
+          }
         }
       }
     } catch {
       // ignore
+    }
+
+    // Upgrade old caches that had >=200 activities before activitiesHistoryComplete existed
+    if (!this.activitiesHistoryComplete && this.cloudActivities.length >= 200 && this.oldestActivityCreatedMs > 0) {
+      this.hasMoreActivities = true;
+    }
+    if (this.cloudAttempts.length > 250) {
+      this.olderAttemptCursorNeedsTimestamp = true;
+    }
+    if (this.cloudActivities.length > 250) {
+      this.olderActivityCursorNeedsTimestamp = true;
     }
 
     // Critical invariant: NEVER preserve a non-zero delta watermark when the cached dataset is empty
@@ -542,18 +614,28 @@ class ApiService {
       this.oldestAttemptCreatedMs = 0;
       this.hasMoreAttempts = false;
       this.attemptsHistoryComplete = false;
+      this.legacyAttemptsSweepDone = false;
+      this.pendingAttemptsGap = null;
+      this.olderAttemptCursorNeedsTimestamp = false;
     }
     if (this.cloudActivities.length === 0) {
       this.lastActivityCreatedMs = 0;
       this.oldestActivityCreatedMs = 0;
       this.hasMoreActivities = false;
+      this.activitiesHistoryComplete = false;
+      this.legacyActivitiesSweepDone = false;
+      this.pendingActivitiesGap = null;
+      this.olderActivityCursorNeedsTimestamp = false;
     }
   }
 
   private async hydrateIndexedDbStores(includeAdminStores: boolean): Promise<void> {
+    if (this.idbInitialHydrated && (!includeAdminStores || this.idbHydrated)) {
+      return;
+    }
     if (this.idbHydratePromise) {
       await this.idbHydratePromise;
-      if (!includeAdminStores || this.idbHydrated) return;
+      if (this.idbInitialHydrated && (!includeAdminStores || this.idbHydrated)) return;
     }
 
     const task = (async () => {
@@ -656,24 +738,73 @@ class ApiService {
               if (metaOldestAtt > 0 && (this.oldestAttemptCreatedMs === 0 || metaOldestAtt < this.oldestAttemptCreatedMs)) {
                 this.oldestAttemptCreatedMs = metaOldestAtt;
               }
-              if (typeof idbMeta.attemptsHistoryComplete === 'boolean' && idbMeta.attemptsHistoryComplete) {
-                this.attemptsHistoryComplete = true;
+              if (typeof idbMeta.attemptsHistoryComplete === 'boolean') {
+                if (idbMeta.attemptsHistoryComplete) {
+                  this.attemptsHistoryComplete = true;
+                  this.hasMoreAttempts = false;
+                } else if (typeof idbMeta.hasMoreAttempts === 'boolean') {
+                  this.hasMoreAttempts = idbMeta.hasMoreAttempts;
+                }
+              }
+              if (typeof idbMeta.legacyAttemptsSweepDone === 'boolean') {
+                this.legacyAttemptsSweepDone = idbMeta.legacyAttemptsSweepDone;
+              }
+              if (
+                idbMeta.pendingAttemptsGap &&
+                typeof idbMeta.pendingAttemptsGap.afterMs === 'number' &&
+                typeof idbMeta.pendingAttemptsGap.beforeMs === 'number'
+              ) {
+                this.pendingAttemptsGap = idbMeta.pendingAttemptsGap;
+              }
+              if (this.cloudAttempts.length > 250) {
+                this.olderAttemptCursorNeedsTimestamp = true;
               }
             } else {
               this.lastAttemptCreatedMs = 0;
               this.oldestAttemptCreatedMs = 0;
               this.hasMoreAttempts = false;
               this.attemptsHistoryComplete = false;
+              this.legacyAttemptsSweepDone = false;
+              this.pendingAttemptsGap = null;
+              this.olderAttemptCursorNeedsTimestamp = false;
             }
             if (this.cloudActivities.length > 0) {
               if (metaLastAct > this.lastActivityCreatedMs) this.lastActivityCreatedMs = metaLastAct;
               if (metaOldestAct > 0 && (this.oldestActivityCreatedMs === 0 || metaOldestAct < this.oldestActivityCreatedMs)) {
                 this.oldestActivityCreatedMs = metaOldestAct;
               }
+              if (typeof idbMeta.activitiesHistoryComplete === 'boolean') {
+                if (idbMeta.activitiesHistoryComplete) {
+                  this.activitiesHistoryComplete = true;
+                  this.hasMoreActivities = false;
+                } else if (typeof idbMeta.hasMoreActivities === 'boolean') {
+                  this.hasMoreActivities = idbMeta.hasMoreActivities;
+                }
+              } else if (this.cloudActivities.length >= 200 && this.oldestActivityCreatedMs > 0) {
+                this.activitiesHistoryComplete = false;
+                this.hasMoreActivities = true;
+              }
+              if (typeof idbMeta.legacyActivitiesSweepDone === 'boolean') {
+                this.legacyActivitiesSweepDone = idbMeta.legacyActivitiesSweepDone;
+              }
+              if (
+                idbMeta.pendingActivitiesGap &&
+                typeof idbMeta.pendingActivitiesGap.afterMs === 'number' &&
+                typeof idbMeta.pendingActivitiesGap.beforeMs === 'number'
+              ) {
+                this.pendingActivitiesGap = idbMeta.pendingActivitiesGap;
+              }
+              if (this.cloudActivities.length > 250) {
+                this.olderActivityCursorNeedsTimestamp = true;
+              }
             } else {
               this.lastActivityCreatedMs = 0;
               this.oldestActivityCreatedMs = 0;
               this.hasMoreActivities = false;
+              this.activitiesHistoryComplete = false;
+              this.legacyActivitiesSweepDone = false;
+              this.pendingActivitiesGap = null;
+              this.olderActivityCursorNeedsTimestamp = false;
             }
             if (Number(idbMeta.lastStudentsSyncAt) > this.lastStudentsSyncAt) {
               this.lastStudentsSyncAt = Number(idbMeta.lastStudentsSyncAt);
@@ -683,7 +814,12 @@ class ApiService {
       } catch (e) {
         console.warn('IndexedDB hydration notice:', e);
       } finally {
+        this.idbInitialHydrated = true;
         if (includeAdminStores) this.idbHydrated = true;
+      }
+
+      if (includeAdminStores && isTeacherFirebaseUser(auth.currentUser)) {
+        this.resumePendingCloudWork();
       }
 
       if (changed) {
@@ -781,15 +917,21 @@ class ApiService {
             persistedActivityCount > 0 ? this.hasMoreActivities || activitiesTruncated : false,
           attemptsHistoryComplete:
             persistedAttemptCount > 0 ? this.attemptsHistoryComplete && !attemptsTruncated : false,
+          activitiesHistoryComplete:
+            persistedActivityCount > 0 ? this.activitiesHistoryComplete && !activitiesTruncated : false,
+          legacyAttemptsSweepDone: persistedAttemptCount > 0 ? this.legacyAttemptsSweepDone : false,
+          legacyActivitiesSweepDone: persistedActivityCount > 0 ? this.legacyActivitiesSweepDone : false,
+          pendingAttemptsGap: this.pendingAttemptsGap,
+          pendingActivitiesGap: this.pendingActivitiesGap,
         })
       );
 
-      // Durable IndexedDB backup with full details (unaffected by 5MB localStorage limit)
+      // Durable IndexedDB backup with full details (unaffected by 5MB localStorage limit and zero artificial slice cap)
       if (this.cloudAttempts.length > 0) {
         idbPutMany('attempts', this.cloudAttempts).catch(() => false);
       }
       if (this.cloudActivities.length > 0) {
-        idbPutMany('activities', this.cloudActivities.slice(0, 2000)).catch(() => false);
+        idbPutMany('activities', this.cloudActivities).catch(() => false);
       }
       if (this.cloudStudents.length > 0) {
         idbPutMany('students', this.cloudStudents).catch(() => false);
@@ -803,6 +945,11 @@ class ApiService {
         hasMoreAttempts: this.cloudAttempts.length > 0 ? this.hasMoreAttempts : false,
         hasMoreActivities: this.cloudActivities.length > 0 ? this.hasMoreActivities : false,
         attemptsHistoryComplete: this.cloudAttempts.length > 0 ? this.attemptsHistoryComplete : false,
+        activitiesHistoryComplete: this.cloudActivities.length > 0 ? this.activitiesHistoryComplete : false,
+        legacyAttemptsSweepDone: this.cloudAttempts.length > 0 ? this.legacyAttemptsSweepDone : false,
+        legacyActivitiesSweepDone: this.cloudActivities.length > 0 ? this.legacyActivitiesSweepDone : false,
+        pendingAttemptsGap: this.pendingAttemptsGap,
+        pendingActivitiesGap: this.pendingActivitiesGap,
       }).catch(() => false);
     } catch {
       // ignore
@@ -822,6 +969,13 @@ class ApiService {
     this.hasMoreAttempts = false;
     this.hasMoreActivities = false;
     this.attemptsHistoryComplete = false;
+    this.activitiesHistoryComplete = false;
+    this.legacyAttemptsSweepDone = false;
+    this.legacyActivitiesSweepDone = false;
+    this.pendingAttemptsGap = null;
+    this.pendingActivitiesGap = null;
+    this.olderAttemptCursorNeedsTimestamp = false;
+    this.olderActivityCursorNeedsTimestamp = false;
     resetPaginationCursors();
   }
 
@@ -1144,14 +1298,15 @@ class ApiService {
   private mergeActivitiesIntoLocalCache(activities: LearningActivity[]): boolean {
     const actMap = new Map<string, LearningActivity>();
     this.getLocalActivitiesList().forEach((a) => {
-      if (a && a.id) actMap.set(a.id, a);
+      if (a && a.id) actMap.set(sanitizeFirestoreId(a.id, 'act'), a);
     });
     const prevSize = actMap.size;
     let changed = false;
     activities.forEach((a) => {
       if (a && a.id) {
-        if (!actMap.has(a.id)) changed = true;
-        actMap.set(a.id, a);
+        const key = sanitizeFirestoreId(a.id, 'act');
+        if (!actMap.has(key)) changed = true;
+        actMap.set(key, a);
       }
     });
     if (changed || actMap.size !== prevSize) {
@@ -1222,10 +1377,16 @@ class ApiService {
         user.emailVerified && user.email && user.email.toLowerCase() === TEACHER_ADMIN_EMAIL
       );
       if (this.cloudIsTeacher) {
-        if (this.cloudAttempts.length === 0) {
+        if (this.cloudAttempts.length === 0 || this.cloudActivities.length === 0) {
           this.hydrateAdminCache();
         }
-        this.hydrateIndexedDbStores(true).catch(() => {});
+        this.hydrateIndexedDbStores(true)
+          .then(() => {
+            if (this.cloudIsTeacher && isTeacherFirebaseUser(auth.currentUser)) {
+              this.resumePendingCloudWork();
+            }
+          })
+          .catch(() => {});
       }
     } else {
       this.cloudConnected = false;
@@ -1273,14 +1434,286 @@ class ApiService {
     return hasRetryableAttempt || hasRetryableActivity;
   }
 
+  private recordCreatedGap(
+    domain: 'attempts' | 'activities',
+    afterMs: number,
+    beforeMs: number
+  ): void {
+    if (!Number.isFinite(afterMs) || !Number.isFinite(beforeMs) || beforeMs <= afterMs) return;
+    if (domain === 'attempts') {
+      if (!this.pendingAttemptsGap) {
+        this.pendingAttemptsGap = { afterMs, beforeMs };
+      } else {
+        this.pendingAttemptsGap = {
+          afterMs: Math.min(this.pendingAttemptsGap.afterMs, afterMs),
+          beforeMs: Math.max(this.pendingAttemptsGap.beforeMs, beforeMs),
+        };
+      }
+    } else {
+      if (!this.pendingActivitiesGap) {
+        this.pendingActivitiesGap = { afterMs, beforeMs };
+      } else {
+        this.pendingActivitiesGap = {
+          afterMs: Math.min(this.pendingActivitiesGap.afterMs, afterMs),
+          beforeMs: Math.max(this.pendingActivitiesGap.beforeMs, beforeMs),
+        };
+      }
+    }
+  }
+
+  private async fillCreatedRangeGap(domain: 'attempts' | 'activities'): Promise<void> {
+    if (!isTeacherFirebaseUser(auth.currentUser) || this.isQuotaCooldownActive(domain)) return;
+    if (Date.now() < this.gapRetryAfterByDomain[domain]) return;
+
+    if (domain === 'attempts') {
+      if (this.fillingAttemptsGap || !this.pendingAttemptsGap) return;
+      this.fillingAttemptsGap = true;
+      try {
+        const gap = { ...this.pendingAttemptsGap };
+        const res = await fetchAttemptsCreatedRange(gap.afterMs, gap.beforeMs);
+        if (res.attempts.length > 0) {
+          const merged = this.mergeCloudAttemptsList(res.attempts);
+          this.cloudAttempts = merged.list;
+          this.mergeAttemptsIntoLocalCache(merged.list);
+        }
+        if (res.error) {
+          if (this.isQuotaError(res.error)) {
+            this.triggerQuotaCooldown(res.error, 'attempts');
+          } else {
+            this.gapRetryAfterByDomain.attempts = Date.now() + 60_000;
+          }
+          if (res.oldestFetchedMs && res.oldestFetchedMs > gap.afterMs && res.oldestFetchedMs < gap.beforeMs) {
+            this.pendingAttemptsGap = { afterMs: gap.afterMs, beforeMs: res.oldestFetchedMs };
+          }
+        } else if (res.complete) {
+          this.pendingAttemptsGap = null;
+          this.gapRetryAfterByDomain.attempts = 0;
+        } else if (res.oldestFetchedMs && res.oldestFetchedMs > gap.afterMs && res.oldestFetchedMs < gap.beforeMs) {
+          this.pendingAttemptsGap = { afterMs: gap.afterMs, beforeMs: res.oldestFetchedMs };
+        } else {
+          this.gapRetryAfterByDomain.attempts = Date.now() + 60_000;
+        }
+        this.persistAdminCache();
+        this.emitDataChanged();
+        if (!this.pendingAttemptsGap && this.attemptsHistoryComplete && this.legacyAttemptsSweepDone) {
+          this.mirrorUnsyncedLocalRecordsAsTeacher('attempts').catch(() => {});
+        }
+      } finally {
+        this.fillingAttemptsGap = false;
+      }
+      return;
+    }
+
+    if (this.fillingActivitiesGap || !this.pendingActivitiesGap) return;
+    this.fillingActivitiesGap = true;
+    try {
+      const gap = { ...this.pendingActivitiesGap };
+      const res = await fetchActivitiesCreatedRange(gap.afterMs, gap.beforeMs);
+      if (res.activities.length > 0) {
+        const merged = this.mergeCloudActivitiesList(res.activities);
+        this.cloudActivities = merged.list;
+        this.mergeActivitiesIntoLocalCache(merged.list);
+      }
+      if (res.error) {
+        if (this.isQuotaError(res.error)) {
+          this.triggerQuotaCooldown(res.error, 'activities');
+        } else {
+          this.gapRetryAfterByDomain.activities = Date.now() + 60_000;
+        }
+        if (res.oldestFetchedMs && res.oldestFetchedMs > gap.afterMs && res.oldestFetchedMs < gap.beforeMs) {
+          this.pendingActivitiesGap = { afterMs: gap.afterMs, beforeMs: res.oldestFetchedMs };
+        }
+      } else if (res.complete) {
+        this.pendingActivitiesGap = null;
+        this.gapRetryAfterByDomain.activities = 0;
+      } else if (res.oldestFetchedMs && res.oldestFetchedMs > gap.afterMs && res.oldestFetchedMs < gap.beforeMs) {
+        this.pendingActivitiesGap = { afterMs: gap.afterMs, beforeMs: res.oldestFetchedMs };
+      } else {
+        this.gapRetryAfterByDomain.activities = Date.now() + 60_000;
+      }
+      this.persistAdminCache();
+      this.emitDataChanged();
+      if (!this.pendingActivitiesGap && this.activitiesHistoryComplete && this.legacyActivitiesSweepDone) {
+        this.mirrorUnsyncedLocalRecordsAsTeacher('activities').catch(() => {});
+      }
+    } finally {
+      this.fillingActivitiesGap = false;
+    }
+  }
+
+  private async mirrorUnsyncedLocalRecordsAsTeacher(
+    domain: 'attempts' | 'activities'
+  ): Promise<void> {
+    if (!isTeacherFirebaseUser(auth.currentUser) || this.isQuotaCooldownActive(domain)) return;
+    if (Date.now() < this.mirrorRetryAfterByDomain[domain]) return;
+
+    if (domain === 'attempts') {
+      if (
+        this.mirroringTeacherLocalAttempts ||
+        this.flushingPendingAttempts ||
+        !this.idbHydrated ||
+        !this.attemptsHistoryComplete ||
+        !this.legacyAttemptsSweepDone ||
+        Boolean(this.pendingAttemptsGap)
+      ) {
+        return;
+      }
+      this.mirroringTeacherLocalAttempts = true;
+      try {
+        const knownCloudAttemptIds = new Set<string>();
+        this.cloudAttempts.forEach((a) => {
+          if (a?.id) {
+            knownCloudAttemptIds.add(sanitizeFirestoreId(a.id, 'att'));
+            knownCloudAttemptIds.add(sanitizeAttemptMergeKey(a.id));
+          }
+        });
+        const candidates = new Map<string, ExamRecord>();
+        [...this.getPureLocalExamRecords(), ...this.getPendingAttempts(), ...this.serverAttempts].forEach(
+          (r) => {
+            if (!r || !r.id || isLegacyDemoAttemptId(r.id) || isLegacyDemoStudentId(r.studentId)) return;
+            const key = sanitizeFirestoreId(r.id, 'att');
+            const mergeKey = sanitizeAttemptMergeKey(r.id);
+            if (
+              !knownCloudAttemptIds.has(key) &&
+              !knownCloudAttemptIds.has(mergeKey) &&
+              !this.sessionFailedMirrorAttemptIds.has(key)
+            ) {
+              candidates.set(key, mergeExamRecordsKeepingDetails(candidates.get(key), r));
+            }
+          }
+        );
+        if (candidates.size === 0) return;
+
+        // Enrich unsynced candidates with full details from IndexedDB before writing to Firestore
+        try {
+          const [idbAtts, idbPendAtts] = await Promise.all([
+            idbGetAll<ExamRecord>('attempts'),
+            idbGetAll<ExamRecord>('pending_attempts'),
+          ]);
+          [...idbAtts, ...idbPendAtts].forEach((r) => {
+            if (!r || !r.id) return;
+            const key = sanitizeFirestoreId(r.id, 'att');
+            const existing = candidates.get(key);
+            if (existing) {
+              candidates.set(key, mergeExamRecordsKeepingDetails(existing, r));
+            }
+          });
+        } catch {
+          // non-blocking
+        }
+
+        const batch = Array.from(candidates.values());
+        const targetSlice = batch.slice(0, 50);
+        const res = await mirrorRecordsToFirestoreAsTeacher({
+          attempts: targetSlice,
+          activities: [],
+          knownCloudAttemptIds,
+          knownCloudActivityIds: new Set(),
+        });
+        const syncedItems = targetSlice.filter((r) =>
+          knownCloudAttemptIds.has(sanitizeFirestoreId(r.id, 'att'))
+        );
+        targetSlice.forEach((r) => {
+          const k = sanitizeFirestoreId(r.id, 'att');
+          if (!knownCloudAttemptIds.has(k) && !this.isQuotaCooldownActive('attempts')) {
+            this.sessionFailedMirrorAttemptIds.add(k);
+          }
+        });
+        if (res.mirroredAttempts > 0 && syncedItems.length > 0) {
+          const merged = this.mergeCloudAttemptsList(syncedItems);
+          this.cloudAttempts = merged.list;
+          syncedItems.forEach((r) => {
+            this.markAttemptConfirmedSynced(r.id);
+            this.removePendingAttempt(r.id);
+          });
+          this.persistAdminCache();
+          this.emitDataChanged();
+        } else if (syncedItems.length === 0) {
+          this.mirrorRetryAfterByDomain.attempts = Date.now() + 60_000;
+        }
+      } catch {
+        this.mirrorRetryAfterByDomain.attempts = Date.now() + 60_000;
+      } finally {
+        this.mirroringTeacherLocalAttempts = false;
+      }
+      return;
+    }
+
+    if (
+      this.mirroringTeacherLocalActivities ||
+      this.flushingPendingActivities ||
+      !this.idbHydrated ||
+      !this.activitiesHistoryComplete ||
+      !this.legacyActivitiesSweepDone ||
+      Boolean(this.pendingActivitiesGap)
+    ) {
+      return;
+    }
+    this.mirroringTeacherLocalActivities = true;
+    try {
+      const knownCloudActivityIds = new Set(
+        this.cloudActivities.map((a) => sanitizeFirestoreId(a.id, 'act'))
+      );
+      const candidates = new Map<string, LearningActivity>();
+      [...this.getLocalActivitiesList(), ...this.getPendingActivities(), ...this.serverActivities].forEach(
+        (a) => {
+          if (!a || !a.id) return;
+          const key = sanitizeFirestoreId(a.id, 'act');
+          if (!knownCloudActivityIds.has(key) && !this.sessionFailedMirrorActivityIds.has(key)) {
+            candidates.set(key, a);
+          }
+        }
+      );
+      if (candidates.size === 0) return;
+
+      const batch = Array.from(candidates.values());
+      const targetSlice = batch.slice(0, 80);
+      const res = await mirrorRecordsToFirestoreAsTeacher({
+        attempts: [],
+        activities: targetSlice,
+        knownCloudAttemptIds: new Set(),
+        knownCloudActivityIds,
+      });
+      const syncedItems = targetSlice.filter((a) =>
+        knownCloudActivityIds.has(sanitizeFirestoreId(a.id, 'act'))
+      );
+      targetSlice.forEach((a) => {
+        const k = sanitizeFirestoreId(a.id, 'act');
+        if (!knownCloudActivityIds.has(k) && !this.isQuotaCooldownActive('activities')) {
+          this.sessionFailedMirrorActivityIds.add(k);
+        }
+      });
+      if (res.mirroredActivities > 0 && syncedItems.length > 0) {
+        const merged = this.mergeCloudActivitiesList(syncedItems);
+        this.cloudActivities = merged.list;
+        syncedItems.forEach((a) => this.markActivityConfirmedSynced(a.id));
+        const syncedSet = new Set(syncedItems.map((a) => sanitizeFirestoreId(a.id, 'act')));
+        const remainingPending = this.getPendingActivities().filter(
+          (a) => !syncedSet.has(sanitizeFirestoreId(a.id, 'act'))
+        );
+        this.savePendingActivities(remainingPending);
+        this.persistAdminCache();
+        this.emitDataChanged();
+      } else if (syncedItems.length === 0) {
+        this.mirrorRetryAfterByDomain.activities = Date.now() + 60_000;
+      }
+    } catch {
+      this.mirrorRetryAfterByDomain.activities = Date.now() + 60_000;
+    } finally {
+      this.mirroringTeacherLocalActivities = false;
+    }
+  }
+
   private scheduleAutoBackfillOlderAttempts(): void {
     if (
       typeof window === 'undefined' ||
       this.autoBackfillScheduled ||
       this.attemptsHistoryComplete ||
       !this.hasMoreAttempts ||
+      !this.oldestAttemptCreatedMs ||
       this.loadingOlderAttempts ||
       this.isQuotaCooldownActive('attempts') ||
+      Date.now() < this.autoBackfillRetryAfterByDomain.attempts ||
       !isTeacherFirebaseUser(auth.currentUser)
     ) {
       return;
@@ -1288,8 +1721,159 @@ class ApiService {
     this.autoBackfillScheduled = true;
     window.setTimeout(() => {
       this.autoBackfillScheduled = false;
-      this.loadAllOlderAttempts(8).catch(() => {});
+      this.loadAllOlderAttempts(40)
+        .then((res) => {
+          if (res.error || (res.hasMore && res.loaded === 0)) {
+            this.autoBackfillRetryAfterByDomain.attempts = Date.now() + 60_000;
+          }
+        })
+        .catch(() => {
+          this.autoBackfillRetryAfterByDomain.attempts = Date.now() + 60_000;
+        });
     }, 300);
+  }
+
+  private scheduleAutoBackfillOlderActivities(): void {
+    if (
+      typeof window === 'undefined' ||
+      this.autoActivitiesBackfillScheduled ||
+      this.activitiesHistoryComplete ||
+      !this.hasMoreActivities ||
+      !this.oldestActivityCreatedMs ||
+      this.loadingOlderActivities ||
+      this.isQuotaCooldownActive('activities') ||
+      Date.now() < this.autoBackfillRetryAfterByDomain.activities ||
+      !isTeacherFirebaseUser(auth.currentUser)
+    ) {
+      return;
+    }
+    this.autoActivitiesBackfillScheduled = true;
+    window.setTimeout(() => {
+      this.autoActivitiesBackfillScheduled = false;
+      this.loadAllOlderActivities(40)
+        .then((res) => {
+          if (res.error || (res.hasMore && res.loaded === 0)) {
+            this.autoBackfillRetryAfterByDomain.activities = Date.now() + 60_000;
+          }
+        })
+        .catch(() => {
+          this.autoBackfillRetryAfterByDomain.activities = Date.now() + 60_000;
+        });
+    }, 450);
+  }
+
+  private async runLegacyTimestampSweep(domain: 'attempts' | 'activities'): Promise<void> {
+    if (!isTeacherFirebaseUser(auth.currentUser) || this.isQuotaCooldownActive(domain)) return;
+    if (Date.now() < this.legacySweepRetryAfterByDomain[domain]) return;
+
+    if (domain === 'attempts') {
+      if (this.sweepingLegacyAttempts || this.legacyAttemptsSweepDone) return;
+      this.sweepingLegacyAttempts = true;
+      try {
+        const res = await fetchAttemptsTimestampFallback(250, 20);
+        if (res.attempts.length > 0) {
+          const merged = this.mergeCloudAttemptsList(res.attempts);
+          this.cloudAttempts = merged.list;
+          this.mergeAttemptsIntoLocalCache(merged.list);
+        }
+        if (res.error) {
+          if (this.isQuotaError(res.error)) {
+            this.triggerQuotaCooldown(res.error, 'attempts');
+          } else {
+            this.legacySweepRetryAfterByDomain.attempts = Date.now() + 300_000;
+          }
+        } else if (res.complete) {
+          this.legacyAttemptsSweepDone = true;
+          this.legacySweepRetryAfterByDomain.attempts = 0;
+        } else {
+          this.legacySweepRetryAfterByDomain.attempts = Date.now() + 300_000;
+        }
+        this.persistAdminCache();
+        this.emitDataChanged();
+      } finally {
+        this.sweepingLegacyAttempts = false;
+      }
+      return;
+    }
+
+    if (this.sweepingLegacyActivities || this.legacyActivitiesSweepDone) return;
+    this.sweepingLegacyActivities = true;
+    try {
+      const res = await fetchActivitiesTimestampFallback(250, 20);
+      if (res.activities.length > 0) {
+        const merged = this.mergeCloudActivitiesList(res.activities);
+        this.cloudActivities = merged.list;
+        this.mergeActivitiesIntoLocalCache(merged.list);
+      }
+      if (res.error) {
+        if (this.isQuotaError(res.error)) {
+          this.triggerQuotaCooldown(res.error, 'activities');
+        } else {
+          this.legacySweepRetryAfterByDomain.activities = Date.now() + 300_000;
+        }
+      } else if (res.complete) {
+        this.legacyActivitiesSweepDone = true;
+        this.legacySweepRetryAfterByDomain.activities = 0;
+      } else {
+        this.legacySweepRetryAfterByDomain.activities = Date.now() + 300_000;
+      }
+      this.persistAdminCache();
+      this.emitDataChanged();
+    } finally {
+      this.sweepingLegacyActivities = false;
+    }
+  }
+
+  resumePendingCloudWork(): void {
+    if (!isTeacherFirebaseUser(auth.currentUser)) return;
+    if (this.pendingAttemptsGap && !this.isQuotaCooldownActive('attempts')) {
+      this.fillCreatedRangeGap('attempts').catch(() => {});
+    }
+    if (this.pendingActivitiesGap && !this.isQuotaCooldownActive('activities')) {
+      this.fillCreatedRangeGap('activities').catch(() => {});
+    }
+    if (this.hasMoreAttempts && !this.attemptsHistoryComplete && !this.isQuotaCooldownActive('attempts')) {
+      this.scheduleAutoBackfillOlderAttempts();
+    }
+    if (this.hasMoreActivities && !this.activitiesHistoryComplete && !this.isQuotaCooldownActive('activities')) {
+      this.scheduleAutoBackfillOlderActivities();
+    }
+    if (this.attemptsHistoryComplete && !this.legacyAttemptsSweepDone && !this.isQuotaCooldownActive('attempts')) {
+      this.runLegacyTimestampSweep('attempts')
+        .then(() => {
+          if (this.idbHydrated && this.legacyAttemptsSweepDone && !this.pendingAttemptsGap) {
+            this.mirrorUnsyncedLocalRecordsAsTeacher('attempts').catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+    if (this.activitiesHistoryComplete && !this.legacyActivitiesSweepDone && !this.isQuotaCooldownActive('activities')) {
+      this.runLegacyTimestampSweep('activities')
+        .then(() => {
+          if (this.idbHydrated && this.legacyActivitiesSweepDone && !this.pendingActivitiesGap) {
+            this.mirrorUnsyncedLocalRecordsAsTeacher('activities').catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+    if (
+      this.idbHydrated &&
+      this.attemptsHistoryComplete &&
+      this.legacyAttemptsSweepDone &&
+      !this.pendingAttemptsGap &&
+      !this.isQuotaCooldownActive('attempts')
+    ) {
+      this.mirrorUnsyncedLocalRecordsAsTeacher('attempts').catch(() => {});
+    }
+    if (
+      this.idbHydrated &&
+      this.activitiesHistoryComplete &&
+      this.legacyActivitiesSweepDone &&
+      !this.pendingActivitiesGap &&
+      !this.isQuotaCooldownActive('activities')
+    ) {
+      this.mirrorUnsyncedLocalRecordsAsTeacher('activities').catch(() => {});
+    }
   }
 
   setCloudSyncData(payload: {
@@ -1298,18 +1882,27 @@ class ApiService {
     activities?: LearningActivity[];
     collection?: 'attempts' | 'students' | 'activities';
     isDelta?: boolean;
+    deltaHitPageLimit?: boolean;
     hasMoreAttempts?: boolean;
     hasMoreActivities?: boolean;
     latestAttemptCreatedMs?: number;
     oldestAttemptCreatedMs?: number;
+    deltaOldestAttemptCreatedMs?: number;
     latestActivityCreatedMs?: number;
     oldestActivityCreatedMs?: number;
+    deltaOldestActivityCreatedMs?: number;
   }): void {
+    const prevLastAttemptMs = this.lastAttemptCreatedMs;
+    const prevLastActivityMs = this.lastActivityCreatedMs;
+
     if (payload.attempts) {
       const merged = this.mergeCloudAttemptsList(payload.attempts);
       this.cloudAttempts = merged.list;
       delete this.collectionErrors.attempts;
       this.mergeAttemptsIntoLocalCache(merged.list);
+    }
+    if (!payload.isDelta && payload.collection === 'attempts') {
+      this.olderAttemptCursorNeedsTimestamp = false;
     }
     if (payload.latestAttemptCreatedMs && payload.latestAttemptCreatedMs > this.lastAttemptCreatedMs) {
       this.lastAttemptCreatedMs = payload.latestAttemptCreatedMs;
@@ -1320,10 +1913,28 @@ class ApiService {
     ) {
       this.oldestAttemptCreatedMs = payload.oldestAttemptCreatedMs;
     }
+    if (
+      payload.isDelta &&
+      payload.collection === 'attempts' &&
+      payload.deltaHitPageLimit &&
+      prevLastAttemptMs > 0
+    ) {
+      const gapAfter = Math.max(0, prevLastAttemptMs - 60_000);
+      const gapBefore = payload.deltaOldestAttemptCreatedMs || 0;
+      if (gapBefore > gapAfter) {
+        this.recordCreatedGap('attempts', gapAfter, gapBefore);
+      }
+    }
     if (typeof payload.hasMoreAttempts === 'boolean') {
-      this.hasMoreAttempts = payload.hasMoreAttempts;
-      if (!payload.isDelta && payload.hasMoreAttempts === false) {
-        this.attemptsHistoryComplete = true;
+      if (!payload.isDelta) {
+        if (payload.hasMoreAttempts === false) {
+          this.hasMoreAttempts = false;
+          this.attemptsHistoryComplete = true;
+        } else if (!this.attemptsHistoryComplete) {
+          this.hasMoreAttempts = true;
+        }
+      } else {
+        this.hasMoreAttempts = payload.hasMoreAttempts;
       }
     }
 
@@ -1341,6 +1952,9 @@ class ApiService {
       delete this.collectionErrors.activities;
       this.mergeActivitiesIntoLocalCache(mergedActs.list);
     }
+    if (!payload.isDelta && payload.collection === 'activities') {
+      this.olderActivityCursorNeedsTimestamp = false;
+    }
     if (payload.latestActivityCreatedMs && payload.latestActivityCreatedMs > this.lastActivityCreatedMs) {
       this.lastActivityCreatedMs = payload.latestActivityCreatedMs;
     }
@@ -1350,8 +1964,29 @@ class ApiService {
     ) {
       this.oldestActivityCreatedMs = payload.oldestActivityCreatedMs;
     }
+    if (
+      payload.isDelta &&
+      payload.collection === 'activities' &&
+      payload.deltaHitPageLimit &&
+      prevLastActivityMs > 0
+    ) {
+      const gapAfter = Math.max(0, prevLastActivityMs - 60_000);
+      const gapBefore = payload.deltaOldestActivityCreatedMs || 0;
+      if (gapBefore > gapAfter) {
+        this.recordCreatedGap('activities', gapAfter, gapBefore);
+      }
+    }
     if (typeof payload.hasMoreActivities === 'boolean') {
-      this.hasMoreActivities = payload.hasMoreActivities;
+      if (!payload.isDelta) {
+        if (payload.hasMoreActivities === false) {
+          this.hasMoreActivities = false;
+          this.activitiesHistoryComplete = true;
+        } else if (!this.activitiesHistoryComplete) {
+          this.hasMoreActivities = true;
+        }
+      } else {
+        this.hasMoreActivities = payload.hasMoreActivities;
+      }
     }
 
     const remainingErrs = Object.values(this.collectionErrors).filter(Boolean);
@@ -1361,14 +1996,7 @@ class ApiService {
       this.persistAdminCache();
     }
 
-    if (
-      payload.collection === 'attempts' &&
-      !payload.isDelta &&
-      payload.hasMoreAttempts === true &&
-      !this.attemptsHistoryComplete
-    ) {
-      this.scheduleAutoBackfillOlderAttempts();
-    }
+    this.resumePendingCloudWork();
 
     this.emitDataChanged();
   }
@@ -1453,23 +2081,35 @@ class ApiService {
   } {
     const current = auth.currentUser;
     const connected = isCloudSyncEligibleUser(current) || this.cloudConnected;
-    const uniqueAttemptIds = new Set([
-      ...this.cloudAttempts.map((a) => sanitizeFirestoreId(a.id, 'att')),
-      ...Array.from(this.confirmedCloudAttemptIds),
-    ]);
+    const isTeacher = isTeacherFirebaseUser(current) || this.cloudIsTeacher;
+
+    // For teacher admin once cloud dataset is loaded, count strictly from deduplicated cloud records
+    // so device-local confirmed ID caches never cause PC vs Phone count divergence.
+    const uniqueAttemptIds = new Set(
+      isTeacher && this.cloudAttempts.length > 0
+        ? this.cloudAttempts.map((a) => sanitizeFirestoreId(a.id, 'att'))
+        : [
+            ...this.cloudAttempts.map((a) => sanitizeFirestoreId(a.id, 'att')),
+            ...Array.from(this.confirmedCloudAttemptIds),
+          ]
+    );
     const uniqueStudentIds = new Set([
       ...this.cloudStudents.map((s) => s.id),
       ...this.serverStudents.map((s) => s.id),
     ]);
-    const uniqueActivityIds = new Set([
-      ...this.cloudActivities.map((a) => sanitizeFirestoreId(a.id, 'act')),
-      ...Array.from(this.confirmedCloudActivityIds),
-    ]);
+    const uniqueActivityIds = new Set(
+      isTeacher && this.cloudActivities.length > 0
+        ? this.cloudActivities.map((a) => sanitizeFirestoreId(a.id, 'act'))
+        : [
+            ...this.cloudActivities.map((a) => sanitizeFirestoreId(a.id, 'act')),
+            ...Array.from(this.confirmedCloudActivityIds),
+          ]
+    );
 
     return {
       connected,
       email: current?.email || this.cloudUserEmail,
-      isTeacher: isTeacherFirebaseUser(current) || this.cloudIsTeacher,
+      isTeacher,
       isAnonymous: Boolean(current?.isAnonymous),
       cloudAttemptCount: uniqueAttemptIds.size,
       cloudStudentCount: uniqueStudentIds.size,
@@ -1576,22 +2216,35 @@ class ApiService {
         this.cloudActivities.map((a) => sanitizeFirestoreId(a.id, 'act'))
       );
 
-      // 1. Server-only and teacher-local real records -> mirror to Firestore
-      const localRealAttempts = this.getLocalAttempts();
-      const mergedAttemptsToMirror = new Map<string, ExamRecord>();
-      [...this.serverAttempts, ...localRealAttempts].forEach((a) => {
-        if (a && a.id && !isLegacyDemoAttemptId(a.id) && !isLegacyDemoStudentId(a.studentId)) {
-          mergedAttemptsToMirror.set(sanitizeFirestoreId(a.id, 'att'), a);
-        }
-      });
+      const canPushAttempts =
+        this.attemptsHistoryComplete &&
+        this.legacyAttemptsSweepDone &&
+        !this.pendingAttemptsGap;
+      const canPushActivities =
+        this.activitiesHistoryComplete &&
+        this.legacyActivitiesSweepDone &&
+        !this.pendingActivitiesGap;
 
-      const localRealActivities = this.getLocalActivitiesList();
+      // 1. Server-only and teacher-local real records -> mirror to Firestore (only after full history & sweep loaded)
+      const localRealAttempts = canPushAttempts ? this.getLocalAttempts() : [];
+      const mergedAttemptsToMirror = new Map<string, ExamRecord>();
+      if (canPushAttempts) {
+        [...this.serverAttempts, ...localRealAttempts].forEach((a) => {
+          if (a && a.id && !isLegacyDemoAttemptId(a.id) && !isLegacyDemoStudentId(a.studentId)) {
+            mergedAttemptsToMirror.set(sanitizeFirestoreId(a.id, 'att'), a);
+          }
+        });
+      }
+
+      const localRealActivities = canPushActivities ? this.getLocalActivitiesList() : [];
       const mergedActivitiesToMirror = new Map<string, LearningActivity>();
-      [...this.serverActivities, ...localRealActivities].forEach((a) => {
-        if (a && a.id) {
-          mergedActivitiesToMirror.set(sanitizeFirestoreId(a.id, 'act'), a);
-        }
-      });
+      if (canPushActivities) {
+        [...this.serverActivities, ...localRealActivities].forEach((a) => {
+          if (a && a.id) {
+            mergedActivitiesToMirror.set(sanitizeFirestoreId(a.id, 'act'), a);
+          }
+        });
+      }
 
       if (mergedAttemptsToMirror.size > 0 || mergedActivitiesToMirror.size > 0) {
         const res = await mirrorRecordsToFirestoreAsTeacher({
@@ -1686,6 +2339,12 @@ class ApiService {
 
     if (options?.force) {
       this.clearQuotaCooldown();
+      this.autoBackfillRetryAfterByDomain = { attempts: 0, activities: 0 };
+      this.gapRetryAfterByDomain = { attempts: 0, activities: 0 };
+      this.legacySweepRetryAfterByDomain = { attempts: 0, activities: 0 };
+      this.mirrorRetryAfterByDomain = { attempts: 0, activities: 0 };
+      this.sessionFailedMirrorAttemptIds.clear();
+      this.sessionFailedMirrorActivityIds.clear();
       this.emitCloudReconnect();
     } else if (!options?.studentsOnly && Date.now() - this.lastManualRefreshAt < 10000) {
       return false;
@@ -1745,6 +2404,14 @@ class ApiService {
         options?.force || this.cloudAttempts.length === 0 ? 0 : this.lastAttemptCreatedMs;
       const effectiveActivitiesSince =
         options?.force || this.cloudActivities.length === 0 ? 0 : this.lastActivityCreatedMs;
+      const prevLastAttemptMs = this.lastAttemptCreatedMs;
+      const prevLastActivityMs = this.lastActivityCreatedMs;
+      const wasAttemptsHistoryComplete = this.attemptsHistoryComplete;
+      const wasActivitiesHistoryComplete = this.activitiesHistoryComplete;
+
+      if (options?.force && !options?.studentsOnly) {
+        resetOlderCursor();
+      }
 
       try {
         const snap = await fetchCloudDataOnce({
@@ -1769,10 +2436,37 @@ class ApiService {
             ) {
               this.oldestAttemptCreatedMs = snap.oldestCreatedMs.attempts;
             }
-            if (typeof snap.hasMore.attempts === 'boolean') {
-              this.hasMoreAttempts = snap.hasMore.attempts;
-              if (effectiveAttemptsSince === 0 && !snap.hasMore.attempts) {
+            if (effectiveAttemptsSince === 0) {
+              if (
+                prevLastAttemptMs > 0 &&
+                snap.oldestCreatedMs.attempts &&
+                snap.oldestCreatedMs.attempts > prevLastAttemptMs
+              ) {
+                this.recordCreatedGap(
+                  'attempts',
+                  Math.max(0, prevLastAttemptMs - 60_000),
+                  snap.oldestCreatedMs.attempts
+                );
+              }
+              if (wasAttemptsHistoryComplete) {
                 this.attemptsHistoryComplete = true;
+                this.hasMoreAttempts = false;
+              } else if (typeof snap.hasMore.attempts === 'boolean') {
+                this.hasMoreAttempts = snap.hasMore.attempts;
+                if (!snap.hasMore.attempts) {
+                  this.attemptsHistoryComplete = true;
+                }
+              }
+              this.olderAttemptCursorNeedsTimestamp = Boolean(
+                this.oldestAttemptCreatedMs > 0 &&
+                  snap.oldestCreatedMs.attempts &&
+                  this.oldestAttemptCreatedMs < snap.oldestCreatedMs.attempts
+              );
+            } else if (snap.deltaHitPageLimit.attempts && prevLastAttemptMs > 0) {
+              const gapAfter = Math.max(0, prevLastAttemptMs - 60_000);
+              const gapBefore = snap.deltaOldestCreatedMs.attempts || 0;
+              if (gapBefore > gapAfter) {
+                this.recordCreatedGap('attempts', gapAfter, gapBefore);
               }
             }
             delete this.collectionErrors.attempts;
@@ -1780,8 +2474,11 @@ class ApiService {
             anySuccess = true;
 
             // Also recover legacy Firestore attempt documents that may lack a createdAt field
+            // without wasting extra reads before multi-page backfill finishes
             if (
-              (options?.force || effectiveAttemptsSince === 0) &&
+              !this.hasMoreAttempts &&
+              this.legacyAttemptsSweepDone &&
+              options?.force &&
               !this.isQuotaCooldownActive('attempts')
             ) {
               const fallbackRes = await fetchAttemptsTimestampFallback(250);
@@ -1837,12 +2534,62 @@ class ApiService {
             ) {
               this.oldestActivityCreatedMs = snap.oldestCreatedMs.activities;
             }
-            if (typeof snap.hasMore.activities === 'boolean') {
-              this.hasMoreActivities = snap.hasMore.activities;
+            if (effectiveActivitiesSince === 0) {
+              if (
+                prevLastActivityMs > 0 &&
+                snap.oldestCreatedMs.activities &&
+                snap.oldestCreatedMs.activities > prevLastActivityMs
+              ) {
+                this.recordCreatedGap(
+                  'activities',
+                  Math.max(0, prevLastActivityMs - 60_000),
+                  snap.oldestCreatedMs.activities
+                );
+              }
+              if (wasActivitiesHistoryComplete) {
+                this.activitiesHistoryComplete = true;
+                this.hasMoreActivities = false;
+              } else if (typeof snap.hasMore.activities === 'boolean') {
+                this.hasMoreActivities = snap.hasMore.activities;
+                if (!snap.hasMore.activities) {
+                  this.activitiesHistoryComplete = true;
+                }
+              }
+              this.olderActivityCursorNeedsTimestamp = Boolean(
+                this.oldestActivityCreatedMs > 0 &&
+                  snap.oldestCreatedMs.activities &&
+                  this.oldestActivityCreatedMs < snap.oldestCreatedMs.activities
+              );
+            } else if (snap.deltaHitPageLimit.activities && prevLastActivityMs > 0) {
+              const gapAfter = Math.max(0, prevLastActivityMs - 60_000);
+              const gapBefore = snap.deltaOldestCreatedMs.activities || 0;
+              if (gapBefore > gapAfter) {
+                this.recordCreatedGap('activities', gapAfter, gapBefore);
+              }
             }
             delete this.collectionErrors.activities;
             if (this.mergeActivitiesIntoLocalCache(mergedActs.list)) shouldEmit = true;
             anySuccess = true;
+
+            // Recover legacy Firestore activity documents without wasting reads before backfill finishes
+            if (
+              !this.hasMoreActivities &&
+              this.legacyActivitiesSweepDone &&
+              options?.force &&
+              !this.isQuotaCooldownActive('activities')
+            ) {
+              const actFallbackRes = await fetchActivitiesTimestampFallback(250);
+              if (actFallbackRes.error) {
+                if (this.isQuotaError(actFallbackRes.error)) {
+                  this.triggerQuotaCooldown(actFallbackRes.error, 'activities');
+                }
+              } else if (actFallbackRes.activities.length > 0) {
+                const fallbackMerged = this.mergeCloudActivitiesList(actFallbackRes.activities);
+                this.cloudActivities = fallbackMerged.list;
+                if (fallbackMerged.changed) shouldEmit = true;
+                if (this.mergeActivitiesIntoLocalCache(fallbackMerged.list)) shouldEmit = true;
+              }
+            }
           } else if (snap.errors.activities) {
             this.collectionErrors.activities = snap.errors.activities.slice(0, 240);
             if (this.isQuotaError(snap.errors.activities)) {
@@ -1870,13 +2617,14 @@ class ApiService {
         this.runTeacherBidirectionalSync(teacherHeaders || {}).catch(() => {});
       }
 
-      if (
-        !options?.studentsOnly &&
-        this.hasMoreAttempts &&
-        !this.attemptsHistoryComplete &&
-        !this.isQuotaCooldownActive('attempts')
-      ) {
-        this.scheduleAutoBackfillOlderAttempts();
+      if (!options?.studentsOnly) {
+        if (!this.isQuotaCooldownActive('attempts') && this.getPendingAttempts().length > 0) {
+          this.flushPendingAttempts().catch(() => {});
+        }
+        if (!this.isQuotaCooldownActive('activities') && this.getPendingActivities().length > 0) {
+          this.flushPendingActivities().catch(() => {});
+        }
+        this.resumePendingCloudWork();
       }
 
       if (shouldEmit) {
@@ -1913,13 +2661,15 @@ class ApiService {
     this.loadingOlderAttempts = true;
     this.emitDataChanged();
     try {
-      const res = await fetchOlderAttemptsPage(this.oldestAttemptCreatedMs);
+      const preferTs = this.olderAttemptCursorNeedsTimestamp;
+      const res = await fetchOlderAttemptsPage(this.oldestAttemptCreatedMs, undefined, preferTs);
       if (res.error) {
         if (this.isQuotaError(res.error)) {
           this.triggerQuotaCooldown(res.error, 'attempts');
         }
         return { loaded: 0, hasMore: this.hasMoreAttempts, error: res.error };
       }
+      this.olderAttemptCursorNeedsTimestamp = false;
       const prevCount = this.cloudAttempts.length;
       const merged = this.mergeCloudAttemptsList(res.attempts);
       this.cloudAttempts = merged.list;
@@ -1936,6 +2686,10 @@ class ApiService {
       this.mergeAttemptsIntoLocalCache(merged.list);
       this.persistAdminCache();
       this.emitDataChanged();
+      if (this.attemptsHistoryComplete) {
+        this.runLegacyTimestampSweep('attempts').catch(() => {});
+        this.mirrorUnsyncedLocalRecordsAsTeacher('attempts').catch(() => {});
+      }
       return { loaded: Math.max(0, merged.list.length - prevCount), hasMore: this.hasMoreAttempts };
     } finally {
       this.loadingOlderAttempts = false;
@@ -1943,7 +2697,7 @@ class ApiService {
     }
   }
 
-  async loadAllOlderAttempts(maxPages = 20): Promise<{
+  async loadAllOlderAttempts(maxPages = 40): Promise<{
     loaded: number;
     pagesLoaded: number;
     hasMore: boolean;
@@ -1969,6 +2723,7 @@ class ApiService {
     let totalLoaded = 0;
     let pagesLoaded = 0;
     let lastError: string | undefined;
+    let prevLastDocId: string | undefined;
 
     try {
       while (
@@ -1979,7 +2734,8 @@ class ApiService {
       ) {
         const prevOldest = this.oldestAttemptCreatedMs;
         const prevCount = this.cloudAttempts.length;
-        const res = await fetchOlderAttemptsPage(prevOldest);
+        const preferTs = this.olderAttemptCursorNeedsTimestamp;
+        const res = await fetchOlderAttemptsPage(prevOldest, undefined, preferTs);
         if (res.error) {
           lastError = res.error;
           if (this.isQuotaError(res.error)) {
@@ -1987,6 +2743,7 @@ class ApiService {
           }
           break;
         }
+        this.olderAttemptCursorNeedsTimestamp = false;
         pagesLoaded++;
         const merged = this.mergeCloudAttemptsList(res.attempts);
         this.cloudAttempts = merged.list;
@@ -1999,21 +2756,30 @@ class ApiService {
           this.oldestAttemptCreatedMs = res.oldestCreatedMs;
         }
         this.hasMoreAttempts = res.hasMore;
-        if (!res.hasMore) {
+        if (!res.hasMore || res.attempts.length === 0) {
+          this.hasMoreAttempts = false;
           this.attemptsHistoryComplete = true;
         }
         this.mergeAttemptsIntoLocalCache(merged.list);
         this.persistAdminCache();
 
         if (!res.hasMore || res.attempts.length === 0) {
-          this.attemptsHistoryComplete = true;
           break;
         }
-        // Guard against an identical page loop if fallback query returned only already-known docs
-        if (added === 0 && !merged.changed && this.oldestAttemptCreatedMs >= prevOldest) {
+        if (res.lastDocId && res.lastDocId === prevLastDocId) {
+          break;
+        }
+        prevLastDocId = res.lastDocId;
+        if (!res.lastDocId && added === 0 && !merged.changed && this.oldestAttemptCreatedMs >= prevOldest) {
           break;
         }
       }
+
+      if (this.attemptsHistoryComplete && !this.isQuotaCooldownActive('attempts')) {
+        await this.runLegacyTimestampSweep('attempts');
+        this.mirrorUnsyncedLocalRecordsAsTeacher('attempts').catch(() => {});
+      }
+
       this.emitDataChanged();
       return {
         loaded: totalLoaded,
@@ -2045,13 +2811,15 @@ class ApiService {
     this.loadingOlderActivities = true;
     this.emitDataChanged();
     try {
-      const res = await fetchOlderActivitiesPage(this.oldestActivityCreatedMs);
+      const preferTs = this.olderActivityCursorNeedsTimestamp;
+      const res = await fetchOlderActivitiesPage(this.oldestActivityCreatedMs, undefined, preferTs);
       if (res.error) {
         if (this.isQuotaError(res.error)) {
           this.triggerQuotaCooldown(res.error, 'activities');
         }
         return { loaded: 0, hasMore: this.hasMoreActivities, error: res.error };
       }
+      this.olderActivityCursorNeedsTimestamp = false;
       const prevCount = this.cloudActivities.length;
       const merged = this.mergeCloudActivitiesList(res.activities);
       this.cloudActivities = merged.list;
@@ -2062,12 +2830,115 @@ class ApiService {
         this.oldestActivityCreatedMs = res.oldestCreatedMs;
       }
       this.hasMoreActivities = res.hasMore;
+      if (!res.hasMore) {
+        this.activitiesHistoryComplete = true;
+      }
       this.mergeActivitiesIntoLocalCache(merged.list);
       this.persistAdminCache();
       this.emitDataChanged();
+      if (this.activitiesHistoryComplete) {
+        this.runLegacyTimestampSweep('activities').catch(() => {});
+        this.mirrorUnsyncedLocalRecordsAsTeacher('activities').catch(() => {});
+      }
       return {
         loaded: Math.max(0, merged.list.length - prevCount),
         hasMore: this.hasMoreActivities,
+      };
+    } finally {
+      this.loadingOlderActivities = false;
+      this.emitDataChanged();
+    }
+  }
+
+  async loadAllOlderActivities(maxPages = 40): Promise<{
+    loaded: number;
+    pagesLoaded: number;
+    hasMore: boolean;
+    error?: string;
+  }> {
+    if (!isTeacherFirebaseUser(auth.currentUser)) {
+      return { loaded: 0, pagesLoaded: 0, hasMore: false, error: 'Chưa xác thực giáo viên.' };
+    }
+    if (this.loadingOlderActivities || !this.oldestActivityCreatedMs || !this.hasMoreActivities) {
+      return { loaded: 0, pagesLoaded: 0, hasMore: this.hasMoreActivities };
+    }
+    if (this.isQuotaCooldownActive('activities')) {
+      return {
+        loaded: 0,
+        pagesLoaded: 0,
+        hasMore: this.hasMoreActivities,
+        error: 'Hệ thống đang tạm nghỉ do hết hạn mức đọc miễn phí hôm nay.',
+      };
+    }
+
+    this.loadingOlderActivities = true;
+    this.emitDataChanged();
+    let totalLoaded = 0;
+    let pagesLoaded = 0;
+    let lastError: string | undefined;
+    let prevLastDocId: string | undefined;
+
+    try {
+      while (
+        pagesLoaded < maxPages &&
+        this.hasMoreActivities &&
+        this.oldestActivityCreatedMs > 0 &&
+        !this.isQuotaCooldownActive('activities')
+      ) {
+        const prevOldest = this.oldestActivityCreatedMs;
+        const prevCount = this.cloudActivities.length;
+        const preferTs = this.olderActivityCursorNeedsTimestamp;
+        const res = await fetchOlderActivitiesPage(prevOldest, undefined, preferTs);
+        if (res.error) {
+          lastError = res.error;
+          if (this.isQuotaError(res.error)) {
+            this.triggerQuotaCooldown(res.error, 'activities');
+          }
+          break;
+        }
+        this.olderActivityCursorNeedsTimestamp = false;
+        pagesLoaded++;
+        const merged = this.mergeCloudActivitiesList(res.activities);
+        this.cloudActivities = merged.list;
+        const added = Math.max(0, merged.list.length - prevCount);
+        totalLoaded += added;
+        if (
+          res.oldestCreatedMs &&
+          (this.oldestActivityCreatedMs === 0 || res.oldestCreatedMs < this.oldestActivityCreatedMs)
+        ) {
+          this.oldestActivityCreatedMs = res.oldestCreatedMs;
+        }
+        this.hasMoreActivities = res.hasMore;
+        if (!res.hasMore || res.activities.length === 0) {
+          this.hasMoreActivities = false;
+          this.activitiesHistoryComplete = true;
+        }
+        this.mergeActivitiesIntoLocalCache(merged.list);
+        this.persistAdminCache();
+
+        if (!res.hasMore || res.activities.length === 0) {
+          break;
+        }
+        if (res.lastDocId && res.lastDocId === prevLastDocId) {
+          break;
+        }
+        prevLastDocId = res.lastDocId;
+        if (!res.lastDocId && added === 0 && !merged.changed && this.oldestActivityCreatedMs >= prevOldest) {
+          break;
+        }
+      }
+
+      if (this.activitiesHistoryComplete && !this.isQuotaCooldownActive('activities')) {
+        await this.runLegacyTimestampSweep('activities');
+        this.mirrorUnsyncedLocalRecordsAsTeacher('activities').catch(() => {});
+      }
+
+      this.emitDataChanged();
+      return {
+        loaded: totalLoaded,
+        pagesLoaded,
+        hasMore: this.hasMoreActivities,
+        error: lastError,
       };
     } finally {
       this.loadingOlderActivities = false;
@@ -2380,7 +3251,7 @@ class ApiService {
     const pendingIds = this.getPendingAttemptIdSet();
     writeAttemptsArrayToLocalStorage(EXAM_RECORDS_KEY, sorted, pendingIds);
     if (sorted.length > 0) {
-      idbPutMany('attempts', sorted.slice(0, 200)).catch(() => false);
+      idbPutMany('attempts', sorted).catch(() => false);
     }
   }
 
@@ -3364,9 +4235,29 @@ class ApiService {
 
     if (importedCount > 0) {
       this.saveLocalAttemptsList(merged);
-      if (isVerifiedFirebaseUser(auth.currentUser)) {
-        // Mirror teacher-imported records to Firestore in background
-        Promise.allSettled(newlyImported.map((r) => syncAttemptToCloud(r))).catch(() => {});
+      newlyImported.forEach((r) => this.addPendingAttempt(r));
+      if (isVerifiedFirebaseUser(auth.currentUser) && !this.isQuotaCooldownActive('attempts')) {
+        Promise.allSettled(
+          newlyImported.map(async (r) => {
+            const res = await syncAttemptToCloud(r);
+            if (res.synced) {
+              this.markAttemptConfirmedSynced(res.attemptId);
+              this.removePendingAttempt(r.id);
+              if (!this.cloudAttempts.some((a) => sanitizeFirestoreId(a.id, 'att') === res.attemptId)) {
+                this.cloudAttempts = [r, ...this.cloudAttempts];
+              }
+            } else if (this.isQuotaError(res.errorMessage || res.errorCode)) {
+              this.triggerQuotaCooldown(res.errorMessage || res.errorCode, 'attempts');
+            }
+          })
+        )
+          .then(() => {
+            if (this.cloudIsTeacher || this.getTeacherToken()) {
+              this.persistAdminCache();
+            }
+            this.emitDataChanged();
+          })
+          .catch(() => {});
       }
       this.emitDataChanged();
     }
@@ -3448,111 +4339,136 @@ class ApiService {
   async flushPendingAttempts(
     user?: UserProfile
   ): Promise<{ synced: number; failed: number; lastError?: string }> {
-    const pending = this.getPendingAttempts();
-    if (pending.length === 0) return { synced: 0, failed: 0 };
-
-    if (this.isQuotaCooldownActive('attempts')) {
-      return {
-        synced: 0,
-        failed: pending.length,
-        lastError:
-          this.collectionErrors.attempts ||
-          this.cloudLastError ||
-          'Máy chủ đang tạm nghỉ theo hạn mức miễn phí; hàng đợi vẫn được bảo toàn.',
-      };
+    if (this.flushingPendingAttempts) {
+      const remaining = this.getPendingAttempts().length;
+      return { synced: 0, failed: remaining };
     }
-
-    let lastError: string | undefined;
-    if (!isCloudSyncEligibleUser(auth.currentUser)) {
-      const session = await ensureAnonymousStudentSession();
-      if (session.user) {
-        this.setCloudAuthContext(session.user);
-      } else {
-        lastError = session.errorMessage || session.errorCode;
-      }
-    }
-    const firebaseReady = isCloudSyncEligibleUser(auth.currentUser);
-    if (!firebaseReady) {
-      return {
-        synced: 0,
-        failed: pending.length,
-        lastError: lastError || 'Chưa kết nối được phiên xác thực Firebase.',
-      };
-    }
-
-    let synced = 0;
-    let failed = 0;
-    const stillPending: ExamRecord[] = [];
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      if (!item || !item.id) continue;
-      if (isLegacyDemoAttemptId(item.id) || isLegacyDemoStudentId(item.studentId)) continue;
-
-      const safeId = sanitizeFirestoreId(item.id, 'att');
-      if (this.confirmedCloudAttemptIds.has(safeId)) {
-        synced++;
-        continue;
-      }
+    this.flushingPendingAttempts = true;
+    try {
+      await this.hydrateIndexedDbStores(this.cloudIsTeacher || Boolean(this.getTeacherToken())).catch(() => {});
+      const pending = this.getPendingAttempts();
+      if (pending.length === 0) return { synced: 0, failed: 0 };
 
       if (this.isQuotaCooldownActive('attempts')) {
-        for (let j = i; j < pending.length; j++) {
-          if (pending[j] && pending[j].id) {
-            stillPending.push(pending[j]);
-            failed++;
-          }
-        }
-        break;
+        return {
+          synced: 0,
+          failed: pending.length,
+          lastError:
+            this.collectionErrors.attempts ||
+            this.cloudLastError ||
+            'Máy chủ đang tạm nghỉ theo hạn mức miễn phí; hàng đợi vẫn được bảo toàn.',
+        };
       }
 
-      let itemFirebaseOk = false;
-      try {
-        const res = await syncAttemptToCloud(item, user);
-        itemFirebaseOk = res.synced;
-        if (res.synced) {
-          this.markAttemptConfirmedSynced(res.attemptId);
-          if (!this.cloudAttempts.some((a) => sanitizeFirestoreId(a.id, 'att') === res.attemptId)) {
-            this.cloudAttempts = [item, ...this.cloudAttempts];
+      let lastError: string | undefined;
+      if (!isCloudSyncEligibleUser(auth.currentUser)) {
+        const session = await ensureAnonymousStudentSession();
+        if (session.user) {
+          this.setCloudAuthContext(session.user);
+        } else {
+          lastError = session.errorMessage || session.errorCode;
+        }
+      }
+      const firebaseReady = isCloudSyncEligibleUser(auth.currentUser);
+      if (!firebaseReady) {
+        return {
+          synced: 0,
+          failed: pending.length,
+          lastError: lastError || 'Chưa kết nối được phiên xác thực Firebase.',
+        };
+      }
+
+      let synced = 0;
+      let failed = 0;
+      const confirmedKeysInRun = new Set<string>();
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i];
+        if (!item || !item.id) continue;
+        if (isLegacyDemoAttemptId(item.id) || isLegacyDemoStudentId(item.studentId)) {
+          confirmedKeysInRun.add(sanitizeAttemptMergeKey(item.id));
+          confirmedKeysInRun.add(sanitizeFirestoreId(item.id, 'att'));
+          continue;
+        }
+
+        const safeId = sanitizeFirestoreId(item.id, 'att');
+        const mergeKey = sanitizeAttemptMergeKey(item.id);
+        if (this.confirmedCloudAttemptIds.has(safeId) || this.confirmedCloudAttemptIds.has(mergeKey)) {
+          confirmedKeysInRun.add(safeId);
+          confirmedKeysInRun.add(mergeKey);
+          synced++;
+          continue;
+        }
+
+        if (this.isQuotaCooldownActive('attempts')) {
+          failed += pending.length - i;
+          break;
+        }
+
+        let itemFirebaseOk = false;
+        try {
+          const res = await syncAttemptToCloud(item, user);
+          itemFirebaseOk = res.synced;
+          if (res.synced) {
+            this.markAttemptConfirmedSynced(res.attemptId);
+            confirmedKeysInRun.add(res.attemptId);
+            confirmedKeysInRun.add(safeId);
+            confirmedKeysInRun.add(mergeKey);
+            if (!this.cloudAttempts.some((a) => sanitizeFirestoreId(a.id, 'att') === res.attemptId)) {
+              this.cloudAttempts = [item, ...this.cloudAttempts];
+            }
+          } else if (res.errorMessage || res.errorCode) {
+            lastError = res.errorMessage || res.errorCode;
+            if (this.isQuotaError(lastError)) {
+              this.triggerQuotaCooldown(lastError, 'attempts');
+            } else if (res.errorCode?.includes('permission-denied') && res.profileVerified) {
+              this.sessionPermissionLockedAttemptIds.add(safeId);
+            }
           }
-        } else if (res.errorMessage || res.errorCode) {
-          lastError = res.errorMessage || res.errorCode;
+        } catch (e: any) {
+          lastError = e?.message ? String(e.message) : 'Firestore write error';
           if (this.isQuotaError(lastError)) {
             this.triggerQuotaCooldown(lastError, 'attempts');
-          } else if (res.errorCode?.includes('permission-denied') && res.profileVerified) {
-            this.sessionPermissionLockedAttemptIds.add(safeId);
           }
+          console.warn('Pending attempt Firestore sync warning:', e);
         }
-      } catch (e: any) {
-        lastError = e?.message ? String(e.message) : 'Firestore write error';
-        if (this.isQuotaError(lastError)) {
-          this.triggerQuotaCooldown(lastError, 'attempts');
+
+        if (this.isLocalExpressEnvironment()) {
+          this.postAttemptToServer(item).catch(() => false);
         }
-        console.warn('Pending attempt Firestore sync warning:', e);
+
+        if (itemFirebaseOk) {
+          synced++;
+        } else {
+          failed++;
+        }
       }
 
-      if (this.isLocalExpressEnvironment()) {
-        this.postAttemptToServer(item).catch(() => false);
+      // Atomic removal: re-read latest queue so items submitted during async flush are NEVER dropped
+      const latestPending = this.getPendingAttempts();
+      const remainingPending = latestPending.filter((p) => {
+        if (!p || !p.id) return false;
+        const k1 = sanitizeFirestoreId(p.id, 'att');
+        const k2 = sanitizeAttemptMergeKey(p.id);
+        return !confirmedKeysInRun.has(k1) && !confirmedKeysInRun.has(k2);
+      });
+      writeAttemptsArrayToLocalStorage(PENDING_ATTEMPTS_KEY, remainingPending);
+      idbReplaceAll('pending_attempts', remainingPending).catch(() => false);
+      if (lastError && failed > 0) {
+        this.collectionErrors.attempts = lastError.slice(0, 240);
+        this.cloudLastError = lastError.slice(0, 240);
+      } else if (failed === 0 && remainingPending.length === 0) {
+        delete this.collectionErrors.attempts;
+        const remainingErrs = Object.values(this.collectionErrors).filter(Boolean);
+        this.cloudLastError = remainingErrs.length > 0 ? remainingErrs[0]! : null;
       }
-
-      if (itemFirebaseOk) {
-        synced++;
-      } else {
-        failed++;
-        stillPending.push(item);
+      if (synced > 0 && (this.cloudIsTeacher || Boolean(this.getTeacherToken()))) {
+        this.persistAdminCache();
       }
+      if (synced > 0 || failed > 0) this.emitDataChanged();
+      return { synced, failed, lastError };
+    } finally {
+      this.flushingPendingAttempts = false;
     }
-
-    writeAttemptsArrayToLocalStorage(PENDING_ATTEMPTS_KEY, stillPending);
-    idbReplaceAll('pending_attempts', stillPending).catch(() => false);
-    if (lastError && failed > 0) {
-      this.collectionErrors.attempts = lastError.slice(0, 240);
-      this.cloudLastError = lastError.slice(0, 240);
-    } else if (failed === 0) {
-      delete this.collectionErrors.attempts;
-      const remainingErrs = Object.values(this.collectionErrors).filter(Boolean);
-      this.cloudLastError = remainingErrs.length > 0 ? remainingErrs[0]! : null;
-    }
-    if (synced > 0 || failed > 0) this.emitDataChanged();
-    return { synced, failed, lastError };
   }
 
   async syncStudentDeviceHistoryToServer(user?: UserProfile | null): Promise<{
@@ -3562,6 +4478,7 @@ class ApiService {
     pendingActivities: number;
     error?: string;
   }> {
+    await this.hydrateIndexedDbStores(false).catch(() => {});
     if (!user || user.role !== 'student') {
       return {
         recoveredAttempts: 0,
@@ -3773,12 +4690,10 @@ class ApiService {
 
   private saveLocalActivitiesList(list: LearningActivity[]): void {
     try {
-      const sorted = [...list]
-        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-        .slice(0, 5000);
+      const sorted = [...list].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
       writeActivitiesArrayToLocalStorage(ACTIVITIES_KEY, sorted);
       if (sorted.length > 0) {
-        idbPutMany('activities', sorted.slice(0, 500)).catch(() => false);
+        idbPutMany('activities', sorted).catch(() => false);
       }
     } catch {
       // ignore
@@ -3942,104 +4857,116 @@ class ApiService {
   }
 
   async flushPendingActivities(): Promise<{ synced: number; failed: number; lastError?: string }> {
-    const pending = this.getPendingActivities();
-    if (pending.length === 0) return { synced: 0, failed: 0 };
-
-    if (this.isQuotaCooldownActive('activities')) {
-      return {
-        synced: 0,
-        failed: pending.length,
-        lastError: this.collectionErrors.activities || this.cloudLastError || undefined,
-      };
+    if (this.flushingPendingActivities) {
+      return { synced: 0, failed: this.getPendingActivities().length };
     }
+    this.flushingPendingActivities = true;
+    try {
+      await this.hydrateIndexedDbStores(this.cloudIsTeacher || Boolean(this.getTeacherToken())).catch(() => {});
+      const pending = this.getPendingActivities();
+      if (pending.length === 0) return { synced: 0, failed: 0 };
 
-    let lastError: string | undefined;
-    if (!isCloudSyncEligibleUser(auth.currentUser)) {
-      const session = await ensureAnonymousStudentSession();
-      if (session.user) {
-        this.setCloudAuthContext(session.user);
-      } else {
-        lastError = session.errorMessage || session.errorCode;
-      }
-    }
-    const firebaseReady = isCloudSyncEligibleUser(auth.currentUser);
-    if (!firebaseReady) {
-      return {
-        synced: 0,
-        failed: pending.length,
-        lastError: lastError || 'Chưa kết nối được phiên xác thực Firebase.',
-      };
-    }
-
-    let synced = 0;
-    let failed = 0;
-    const stillPending: LearningActivity[] = [];
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      if (!item || !item.id) continue;
-      const safeId = sanitizeFirestoreId(item.id, 'act');
-      if (this.confirmedCloudActivityIds.has(safeId)) {
-        synced++;
-        continue;
-      }
       if (this.isQuotaCooldownActive('activities')) {
-        for (let j = i; j < pending.length; j++) {
-          if (pending[j] && pending[j].id) {
-            stillPending.push(pending[j]);
+        return {
+          synced: 0,
+          failed: pending.length,
+          lastError: this.collectionErrors.activities || this.cloudLastError || undefined,
+        };
+      }
+
+      let lastError: string | undefined;
+      if (!isCloudSyncEligibleUser(auth.currentUser)) {
+        const session = await ensureAnonymousStudentSession();
+        if (session.user) {
+          this.setCloudAuthContext(session.user);
+        } else {
+          lastError = session.errorMessage || session.errorCode;
+        }
+      }
+      const firebaseReady = isCloudSyncEligibleUser(auth.currentUser);
+      if (!firebaseReady) {
+        return {
+          synced: 0,
+          failed: pending.length,
+          lastError: lastError || 'Chưa kết nối được phiên xác thực Firebase.',
+        };
+      }
+
+      let synced = 0;
+      let failed = 0;
+      const confirmedActivityKeysInRun = new Set<string>();
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i];
+        if (!item || !item.id) continue;
+        const safeId = sanitizeFirestoreId(item.id, 'act');
+        if (this.confirmedCloudActivityIds.has(safeId)) {
+          confirmedActivityKeysInRun.add(safeId);
+          synced++;
+          continue;
+        }
+        if (this.isQuotaCooldownActive('activities')) {
+          failed += pending.length - i;
+          break;
+        }
+        if (this.syncingActivityIds.has(item.id)) {
+          continue;
+        }
+        this.syncingActivityIds.add(item.id);
+        try {
+          let firebaseOk = false;
+          const res = await syncActivityToCloud(item);
+          firebaseOk = res.synced;
+          if (res.synced) {
+            this.markActivityConfirmedSynced(res.activityId);
+            confirmedActivityKeysInRun.add(res.activityId);
+            confirmedActivityKeysInRun.add(safeId);
+            if (!this.cloudActivities.some((a) => sanitizeFirestoreId(a.id, 'act') === res.activityId)) {
+              this.cloudActivities = [item, ...this.cloudActivities];
+            }
+            const isoDate = new Date(item.timestamp || Date.now()).toISOString().slice(0, 10);
+            this.markActivitySessionDeduped(
+              this.getActivitySessionDedupKey(item.type, item.studentId, item.lessonId, isoDate)
+            );
+          } else if (res.errorMessage || res.errorCode) {
+            lastError = res.errorMessage || res.errorCode;
+            if (this.isQuotaError(lastError)) {
+              this.triggerQuotaCooldown(lastError, 'activities');
+            }
+          }
+
+          if (this.isLocalExpressEnvironment()) {
+            this.postActivityToServer(item).catch(() => false);
+          }
+
+          if (firebaseOk) {
+            synced++;
+          } else {
             failed++;
           }
-        }
-        break;
-      }
-      if (this.syncingActivityIds.has(item.id)) {
-        stillPending.push(item);
-        continue;
-      }
-      this.syncingActivityIds.add(item.id);
-      try {
-        let firebaseOk = false;
-        const res = await syncActivityToCloud(item);
-        firebaseOk = res.synced;
-        if (res.synced) {
-          this.markActivityConfirmedSynced(res.activityId);
-          if (!this.cloudActivities.some((a) => sanitizeFirestoreId(a.id, 'act') === res.activityId)) {
-            this.cloudActivities = [item, ...this.cloudActivities];
-          }
-          const isoDate = new Date(item.timestamp || Date.now()).toISOString().slice(0, 10);
-          this.markActivitySessionDeduped(
-            this.getActivitySessionDedupKey(item.type, item.studentId, item.lessonId, isoDate)
-          );
-        } else if (res.errorMessage || res.errorCode) {
-          lastError = res.errorMessage || res.errorCode;
+        } catch (e: any) {
+          lastError = e?.message ? String(e.message) : 'Firestore activity write error';
           if (this.isQuotaError(lastError)) {
             this.triggerQuotaCooldown(lastError, 'activities');
           }
-        }
-
-        if (this.isLocalExpressEnvironment()) {
-          this.postActivityToServer(item).catch(() => false);
-        }
-
-        if (firebaseOk) {
-          synced++;
-        } else {
           failed++;
-          stillPending.push(item);
+        } finally {
+          this.syncingActivityIds.delete(item.id);
         }
-      } catch (e: any) {
-        lastError = e?.message ? String(e.message) : 'Firestore activity write error';
-        if (this.isQuotaError(lastError)) {
-          this.triggerQuotaCooldown(lastError, 'activities');
-        }
-        failed++;
-        stillPending.push(item);
-      } finally {
-        this.syncingActivityIds.delete(item.id);
       }
+      // Atomic removal: re-read latest queue so new activities recorded during async flush are preserved
+      const latestPendingActivities = this.getPendingActivities();
+      const remainingPendingActivities = latestPendingActivities.filter(
+        (a) => a && a.id && !confirmedActivityKeysInRun.has(sanitizeFirestoreId(a.id, 'act'))
+      );
+      this.savePendingActivities(remainingPendingActivities);
+      if (synced > 0 && (this.cloudIsTeacher || Boolean(this.getTeacherToken()))) {
+        this.persistAdminCache();
+      }
+      if (synced > 0) this.emitDataChanged();
+      return { synced, failed, lastError };
+    } finally {
+      this.flushingPendingActivities = false;
     }
-    this.savePendingActivities(stillPending);
-    if (synced > 0) this.emitDataChanged();
-    return { synced, failed, lastError };
   }
 
   getLearningActivities(filters?: {
@@ -4049,18 +4976,14 @@ class ApiService {
     type?: 'all' | LearningActivityType;
   }): LearningActivity[] {
     const map = new Map<string, LearningActivity>();
-    this.getLocalActivitiesList().forEach((a) => {
-      if (a && a.id) map.set(a.id, a);
-    });
-    this.getPendingActivities().forEach((a) => {
-      if (a && a.id) map.set(a.id, a);
-    });
-    this.serverActivities.forEach((a) => {
-      if (a && a.id) map.set(a.id, a);
-    });
-    this.cloudActivities.forEach((a) => {
-      if (a && a.id) map.set(a.id, a);
-    });
+    const upsertActivity = (a: LearningActivity) => {
+      if (!a || !a.id) return;
+      map.set(sanitizeFirestoreId(a.id, 'act'), a);
+    };
+    this.getLocalActivitiesList().forEach(upsertActivity);
+    this.getPendingActivities().forEach(upsertActivity);
+    this.serverActivities.forEach(upsertActivity);
+    this.cloudActivities.forEach(upsertActivity);
 
     let list = Array.from(map.values());
 

@@ -159,7 +159,7 @@ export function writeActivitiesArrayToLocalStorage(
   activities: LearningActivity[]
 ): { persistedCount: number; truncated: boolean } {
   const sorted = [...activities].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-  const caps = [1500, 800, 300, 100, 30, 10];
+  const caps = [3000, 1500, 800, 300, 100, 30, 10];
   for (const cap of caps) {
     const slice = sorted.slice(0, cap);
     try {

@@ -172,6 +172,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     setDataVersion((v) => v + 1);
   };
 
+  const handleLoadAllOlderActivities = async () => {
+    await apiService.loadAllOlderActivities();
+    setCloudStatus(apiService.getCloudSyncStatus());
+    setDataVersion((v) => v + 1);
+  };
+
   // Filter & pagination states for analytics
   const [selectedClass, setSelectedClass] = useState<string>('all');
   const [studentSearch, setStudentSearch] = useState<string>('');
@@ -2776,23 +2782,42 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                     </>
                   )}
                   {cloudStatus.hasMoreActivities && (
-                    <button
-                      type="button"
-                      disabled={cloudStatus.loadingOlderActivities || connectingCloud}
-                      onClick={handleLoadOlderActivities}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-sky-100 text-sky-900 border border-sky-300 text-xs font-bold cursor-pointer disabled:opacity-50"
-                    >
-                      <History className="w-3.5 h-3.5" />
-                      <span>
-                        {cloudStatus.loadingOlderActivities
-                          ? isEn
-                            ? 'Loading older activities...'
-                            : 'Đang tải hoạt động cũ hơn...'
-                          : isEn
-                            ? 'Load Older Activities'
-                            : 'Tải thêm hoạt động cũ hơn'}
-                      </span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={cloudStatus.loadingOlderActivities || connectingCloud}
+                        onClick={handleLoadOlderActivities}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-sky-100 text-sky-900 border border-sky-300 text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <History className="w-3.5 h-3.5" />
+                        <span>
+                          {cloudStatus.loadingOlderActivities
+                            ? isEn
+                              ? 'Loading older activities...'
+                              : 'Đang tải hoạt động cũ hơn...'
+                            : isEn
+                              ? 'Load Older Activities'
+                              : 'Tải thêm hoạt động cũ hơn'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cloudStatus.loadingOlderActivities || connectingCloud}
+                        onClick={handleLoadAllOlderActivities}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <Cloud className="w-3.5 h-3.5" />
+                        <span>
+                          {cloudStatus.loadingOlderActivities
+                            ? isEn
+                              ? 'Loading full activity history...'
+                              : 'Đang tải toàn bộ hoạt động...'
+                            : isEn
+                              ? 'Load Full Activity History'
+                              : 'Tải toàn bộ lịch sử hoạt động'}
+                        </span>
+                      </button>
+                    </>
                   )}
                 </div>
               )}

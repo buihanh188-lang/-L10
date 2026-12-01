@@ -942,6 +942,8 @@ export async function mirrorRecordsToFirestoreAsTeacher(params: {
       if (res.synced) {
         params.knownCloudAttemptIds.add(res.attemptId);
         mirroredAttempts++;
+      } else if (res.errorCode === 'resource-exhausted') {
+        break;
       }
     } catch {
       // non-blocking
@@ -958,6 +960,8 @@ export async function mirrorRecordsToFirestoreAsTeacher(params: {
       if (res.synced) {
         params.knownCloudActivityIds.add(res.activityId);
         mirroredActivities++;
+      } else if (res.errorCode === 'resource-exhausted') {
+        break;
       }
     } catch {
       // non-blocking
@@ -1094,12 +1098,29 @@ const STUDENTS_PAGE_SIZE = 400;
 const MAX_STUDENTS_PAGES = 5;
 const DELTA_OVERLAP_MS = 60_000;
 
-let lastAttemptDocCursor: QueryDocumentSnapshot<DocumentData> | null = null;
-let lastActivityDocCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+let initialAttemptDocCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+let olderAttemptDocCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+let initialActivityDocCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+let olderActivityDocCursor: QueryDocumentSnapshot<DocumentData> | null = null;
 
-export function resetPaginationCursors(): void {
-  lastAttemptDocCursor = null;
-  lastActivityDocCursor = null;
+export function resetPaginationCursors(domain?: 'attempts' | 'activities'): void {
+  if (!domain || domain === 'attempts') {
+    initialAttemptDocCursor = null;
+    olderAttemptDocCursor = null;
+  }
+  if (!domain || domain === 'activities') {
+    initialActivityDocCursor = null;
+    olderActivityDocCursor = null;
+  }
+}
+
+export function resetOlderCursor(domain?: 'attempts' | 'activities'): void {
+  if (!domain || domain === 'attempts') {
+    olderAttemptDocCursor = null;
+  }
+  if (!domain || domain === 'activities') {
+    olderActivityDocCursor = null;
+  }
 }
 
 export interface SubscribeCloudOptions {
@@ -1114,12 +1135,15 @@ export interface CloudUpdatePayload {
   activities?: LearningActivity[];
   collection?: 'attempts' | 'students' | 'activities';
   isDelta?: boolean;
+  deltaHitPageLimit?: boolean;
   hasMoreAttempts?: boolean;
   hasMoreActivities?: boolean;
   latestAttemptCreatedMs?: number;
   oldestAttemptCreatedMs?: number;
+  deltaOldestAttemptCreatedMs?: number;
   latestActivityCreatedMs?: number;
   oldestActivityCreatedMs?: number;
+  deltaOldestActivityCreatedMs?: number;
 }
 
 export function subscribeAttemptsData(
@@ -1151,7 +1175,8 @@ export function subscribeAttemptsData(
     attemptsQuery,
     (snapshot) => {
       if (attemptsSinceMs === 0) {
-        lastAttemptDocCursor =
+        // Only updates Page-1 initial cursor; never clobbers an in-flight olderAttemptDocCursor
+        initialAttemptDocCursor =
           snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
       }
       let latestCreated = 0;
@@ -1170,9 +1195,11 @@ export function subscribeAttemptsData(
         attempts,
         collection: 'attempts',
         isDelta: attemptsSinceMs > 0,
+        deltaHitPageLimit: attemptsSinceMs > 0 ? snapshot.docs.length >= pageLimit : undefined,
         hasMoreAttempts: attemptsSinceMs === 0 ? snapshot.docs.length >= pageLimit : undefined,
         latestAttemptCreatedMs: latestCreated || undefined,
         oldestAttemptCreatedMs: attemptsSinceMs === 0 ? oldestCreated || undefined : undefined,
+        deltaOldestAttemptCreatedMs: attemptsSinceMs > 0 ? oldestCreated || undefined : undefined,
       });
     },
     (error) => {
@@ -1211,7 +1238,8 @@ export function subscribeActivitiesData(
     activitiesQuery,
     (snapshot) => {
       if (activitiesSinceMs === 0) {
-        lastActivityDocCursor =
+        // Only updates Page-1 initial cursor; never clobbers an in-flight olderActivityDocCursor
+        initialActivityDocCursor =
           snapshot.docs.length > 0 ? snapshot.docs[snapshot.docs.length - 1] : null;
       }
       let latestCreated = 0;
@@ -1230,9 +1258,11 @@ export function subscribeActivitiesData(
         activities,
         collection: 'activities',
         isDelta: activitiesSinceMs > 0,
+        deltaHitPageLimit: activitiesSinceMs > 0 ? snapshot.docs.length >= pageLimit : undefined,
         hasMoreActivities: activitiesSinceMs === 0 ? snapshot.docs.length >= pageLimit : undefined,
         latestActivityCreatedMs: latestCreated || undefined,
         oldestActivityCreatedMs: activitiesSinceMs === 0 ? oldestCreated || undefined : undefined,
+        deltaOldestActivityCreatedMs: activitiesSinceMs > 0 ? oldestCreated || undefined : undefined,
       });
     },
     (error) => {
@@ -1279,6 +1309,10 @@ export interface FetchCloudSnapshotResult {
     attempts: boolean;
     activities: boolean;
   };
+  deltaHitPageLimit: {
+    attempts?: boolean;
+    activities?: boolean;
+  };
   hasMore: {
     attempts?: boolean;
     activities?: boolean;
@@ -1288,6 +1322,10 @@ export interface FetchCloudSnapshotResult {
     activities?: number;
   };
   oldestCreatedMs: {
+    attempts?: number;
+    activities?: number;
+  };
+  deltaOldestCreatedMs: {
     attempts?: number;
     activities?: number;
   };
@@ -1325,8 +1363,10 @@ export async function fetchCloudDataOnce(options?: {
   let activities: LearningActivity[] = [];
   const fetched = { attempts: false, students: false, activities: false };
   const hasMore: { attempts?: boolean; activities?: boolean } = {};
+  const deltaHitPageLimit: { attempts?: boolean; activities?: boolean } = {};
   const latestCreatedMs: { attempts?: number; activities?: number } = {};
   const oldestCreatedMs: { attempts?: number; activities?: number } = {};
+  const deltaOldestCreatedMs: { attempts?: number; activities?: number } = {};
   const errors: { attempts?: string; students?: string; activities?: string } = {};
 
   const attemptsTask = (async () => {
@@ -1345,7 +1385,7 @@ export async function fetchCloudDataOnce(options?: {
           : query(collection(db, 'attempts'), orderBy('createdAt', 'desc'), limit(pageLimit));
       const attSnap = await getDocs(attemptsQuery);
       if (attemptsSinceMs === 0) {
-        lastAttemptDocCursor =
+        initialAttemptDocCursor =
           attSnap.docs.length > 0 ? attSnap.docs[attSnap.docs.length - 1] : null;
       }
       let maxC = 0;
@@ -1364,6 +1404,9 @@ export async function fetchCloudDataOnce(options?: {
       if (attemptsSinceMs === 0) {
         hasMore.attempts = attSnap.docs.length >= pageLimit;
         if (minC > 0) oldestCreatedMs.attempts = minC;
+      } else {
+        deltaHitPageLimit.attempts = attSnap.docs.length >= pageLimit;
+        if (minC > 0) deltaOldestCreatedMs.attempts = minC;
       }
       fetched.attempts = true;
     } catch (error) {
@@ -1388,7 +1431,7 @@ export async function fetchCloudDataOnce(options?: {
           : query(collection(db, 'activities'), orderBy('createdAt', 'desc'), limit(pageLimit));
       const actSnap = await getDocs(activitiesQuery);
       if (activitiesSinceMs === 0) {
-        lastActivityDocCursor =
+        initialActivityDocCursor =
           actSnap.docs.length > 0 ? actSnap.docs[actSnap.docs.length - 1] : null;
       }
       let maxC = 0;
@@ -1407,6 +1450,9 @@ export async function fetchCloudDataOnce(options?: {
       if (activitiesSinceMs === 0) {
         hasMore.activities = actSnap.docs.length >= pageLimit;
         if (minC > 0) oldestCreatedMs.activities = minC;
+      } else {
+        deltaHitPageLimit.activities = actSnap.docs.length >= pageLimit;
+        if (minC > 0) deltaOldestCreatedMs.activities = minC;
       }
       fetched.activities = true;
     } catch (error) {
@@ -1453,9 +1499,11 @@ export async function fetchCloudDataOnce(options?: {
     students,
     activities,
     isDelta: { attempts: attemptsSinceMs > 0, activities: activitiesSinceMs > 0 },
+    deltaHitPageLimit,
     hasMore,
     latestCreatedMs,
     oldestCreatedMs,
+    deltaOldestCreatedMs,
     fetched,
     errors,
   };
@@ -1463,11 +1511,13 @@ export async function fetchCloudDataOnce(options?: {
 
 export async function fetchOlderAttemptsPage(
   beforeCreatedMs: number,
-  pageSize = DEFAULT_ADMIN_PAGE_SIZE
+  pageSize = DEFAULT_ADMIN_PAGE_SIZE,
+  preferTimestampStart = false
 ): Promise<{
   attempts: ExamRecord[];
   hasMore: boolean;
   oldestCreatedMs?: number;
+  lastDocId?: string;
   error?: string;
 }> {
   const user = auth.currentUser;
@@ -1475,14 +1525,14 @@ export async function fetchOlderAttemptsPage(
     return { attempts: [], hasMore: false, error: 'Chưa xác thực tài khoản giáo viên.' };
   }
   try {
-    // Prefer DocumentSnapshot cursor (tie-safe); fall back to startAt(Timestamp) after cache reload
-    // so tied createdAt timestamps at page boundaries are never skipped (merged by doc ID).
-    const usedDocCursor = Boolean(lastAttemptDocCursor);
-    const q = lastAttemptDocCursor
+    // Use dedicated olderAttemptDocCursor; use initialAttemptDocCursor only on page 1 -> page 2
+    // unless caller asks to jump by Timestamp (e.g. cache already had >250 docs before reload).
+    const activeCursor = olderAttemptDocCursor || (preferTimestampStart ? null : initialAttemptDocCursor);
+    const q = activeCursor
       ? query(
           collection(db, 'attempts'),
           orderBy('createdAt', 'desc'),
-          startAfter(lastAttemptDocCursor),
+          startAfter(activeCursor),
           limit(pageSize)
         )
       : query(
@@ -1493,9 +1543,9 @@ export async function fetchOlderAttemptsPage(
         );
     const snap = await getDocs(q);
     if (snap.docs.length > 0) {
-      lastAttemptDocCursor = snap.docs[snap.docs.length - 1];
+      olderAttemptDocCursor = snap.docs[snap.docs.length - 1];
     } else {
-      lastAttemptDocCursor = null;
+      olderAttemptDocCursor = null;
     }
     let minC = 0;
     const list: ExamRecord[] = [];
@@ -1509,8 +1559,9 @@ export async function fetchOlderAttemptsPage(
     const attempts = list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
     return {
       attempts,
-      hasMore: usedDocCursor ? snap.docs.length >= pageSize : snap.docs.length >= pageSize,
+      hasMore: snap.docs.length >= pageSize,
       oldestCreatedMs: minC || undefined,
+      lastDocId: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1].id : undefined,
     };
   } catch (error) {
     const info = logFirestoreError(error, OperationType.LIST, 'attempts');
@@ -1519,37 +1570,61 @@ export async function fetchOlderAttemptsPage(
 }
 
 export async function fetchAttemptsTimestampFallback(
-  pageSize = DEFAULT_ADMIN_PAGE_SIZE
+  pageSize = DEFAULT_ADMIN_PAGE_SIZE,
+  maxPages = 1
 ): Promise<{
   attempts: ExamRecord[];
+  complete: boolean;
   error?: string;
 }> {
   const user = auth.currentUser;
   if (!isTeacherFirebaseUser(user)) {
-    return { attempts: [], error: 'Chưa xác thực tài khoản giáo viên.' };
+    return { attempts: [], complete: false, error: 'Chưa xác thực tài khoản giáo viên.' };
   }
+  const list: ExamRecord[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let complete = false;
   try {
-    const q = query(collection(db, 'attempts'), orderBy('timestamp', 'desc'), limit(pageSize));
-    const snap = await getDocs(q);
-    const list: ExamRecord[] = [];
-    snap.docs.forEach((d) => {
-      const parsed = safeParseExamRecord(d.id, d.data());
-      if (parsed && parsed.id) list.push(parsed);
-    });
-    return { attempts: list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)) };
+    for (let page = 0; page < maxPages; page++) {
+      const q: Query<DocumentData> = cursor
+        ? query(
+            collection(db, 'attempts'),
+            orderBy('timestamp', 'desc'),
+            startAfter(cursor),
+            limit(pageSize)
+          )
+        : query(collection(db, 'attempts'), orderBy('timestamp', 'desc'), limit(pageSize));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      snap.docs.forEach((d: QueryDocumentSnapshot<DocumentData>) => {
+        const parsed = safeParseExamRecord(d.id, d.data());
+        if (parsed && parsed.id) list.push(parsed);
+      });
+      if (snap.docs.length < pageSize) {
+        complete = true;
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return { attempts: list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)), complete };
   } catch (error) {
     const info = logFirestoreError(error, OperationType.LIST, 'attempts');
-    return { attempts: [], error: info.error };
+    return {
+      attempts: list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+      complete: false,
+      error: info.error,
+    };
   }
 }
 
 export async function fetchOlderActivitiesPage(
   beforeCreatedMs: number,
-  pageSize = DEFAULT_ADMIN_PAGE_SIZE
+  pageSize = DEFAULT_ADMIN_PAGE_SIZE,
+  preferTimestampStart = false
 ): Promise<{
   activities: LearningActivity[];
   hasMore: boolean;
   oldestCreatedMs?: number;
+  lastDocId?: string;
   error?: string;
 }> {
   const user = auth.currentUser;
@@ -1557,11 +1632,13 @@ export async function fetchOlderActivitiesPage(
     return { activities: [], hasMore: false, error: 'Chưa xác thực tài khoản giáo viên.' };
   }
   try {
-    const q = lastActivityDocCursor
+    const activeCursor =
+      olderActivityDocCursor || (preferTimestampStart ? null : initialActivityDocCursor);
+    const q = activeCursor
       ? query(
           collection(db, 'activities'),
           orderBy('createdAt', 'desc'),
-          startAfter(lastActivityDocCursor),
+          startAfter(activeCursor),
           limit(pageSize)
         )
       : query(
@@ -1572,9 +1649,9 @@ export async function fetchOlderActivitiesPage(
         );
     const snap = await getDocs(q);
     if (snap.docs.length > 0) {
-      lastActivityDocCursor = snap.docs[snap.docs.length - 1];
+      olderActivityDocCursor = snap.docs[snap.docs.length - 1];
     } else {
-      lastActivityDocCursor = null;
+      olderActivityDocCursor = null;
     }
     let minC = 0;
     const list: LearningActivity[] = [];
@@ -1590,9 +1667,201 @@ export async function fetchOlderActivitiesPage(
       activities,
       hasMore: snap.docs.length >= pageSize,
       oldestCreatedMs: minC || undefined,
+      lastDocId: snap.docs.length > 0 ? snap.docs[snap.docs.length - 1].id : undefined,
     };
   } catch (error) {
     const info = logFirestoreError(error, OperationType.LIST, 'activities');
     return { activities: [], hasMore: false, error: info.error };
+  }
+}
+
+export async function fetchActivitiesTimestampFallback(
+  pageSize = DEFAULT_ADMIN_PAGE_SIZE,
+  maxPages = 1
+): Promise<{
+  activities: LearningActivity[];
+  complete: boolean;
+  error?: string;
+}> {
+  const user = auth.currentUser;
+  if (!isTeacherFirebaseUser(user)) {
+    return { activities: [], complete: false, error: 'Chưa xác thực tài khoản giáo viên.' };
+  }
+  const list: LearningActivity[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let complete = false;
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const q: Query<DocumentData> = cursor
+        ? query(
+            collection(db, 'activities'),
+            orderBy('timestamp', 'desc'),
+            startAfter(cursor),
+            limit(pageSize)
+          )
+        : query(collection(db, 'activities'), orderBy('timestamp', 'desc'), limit(pageSize));
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      snap.docs.forEach((d: QueryDocumentSnapshot<DocumentData>) => {
+        const parsed = safeParseLearningActivity(d.id, d.data());
+        if (parsed && parsed.id) list.push(parsed);
+      });
+      if (snap.docs.length < pageSize) {
+        complete = true;
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return { activities: list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)), complete };
+  } catch (error) {
+    const info = logFirestoreError(error, OperationType.LIST, 'activities');
+    return {
+      activities: list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+      complete: false,
+      error: info.error,
+    };
+  }
+}
+
+export async function fetchAttemptsCreatedRange(
+  afterMs: number,
+  beforeMs: number,
+  pageSize = DEFAULT_ADMIN_PAGE_SIZE,
+  maxPages = 20
+): Promise<{
+  attempts: ExamRecord[];
+  complete: boolean;
+  oldestFetchedMs?: number;
+  error?: string;
+}> {
+  const user = auth.currentUser;
+  if (!isTeacherFirebaseUser(user)) {
+    return { attempts: [], complete: false, error: 'Chưa xác thực tài khoản giáo viên.' };
+  }
+  const safeAfter = Math.max(0, afterMs);
+  const safeBefore = Math.max(safeAfter, beforeMs);
+  const collected: ExamRecord[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let oldestFetchedMs: number | undefined;
+  let complete = false;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const q: Query<DocumentData> = cursor
+        ? query(
+            collection(db, 'attempts'),
+            where('createdAt', '>=', Timestamp.fromMillis(safeAfter)),
+            where('createdAt', '<=', Timestamp.fromMillis(safeBefore)),
+            orderBy('createdAt', 'desc'),
+            startAfter(cursor),
+            limit(pageSize)
+          )
+        : query(
+            collection(db, 'attempts'),
+            where('createdAt', '>=', Timestamp.fromMillis(safeAfter)),
+            where('createdAt', '<=', Timestamp.fromMillis(safeBefore)),
+            orderBy('createdAt', 'desc'),
+            limit(pageSize)
+          );
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      snap.docs.forEach((d: QueryDocumentSnapshot<DocumentData>) => {
+        const data = d.data();
+        const cMs = extractCreatedAtMs(data);
+        if (cMs > 0 && (oldestFetchedMs === undefined || cMs < oldestFetchedMs)) {
+          oldestFetchedMs = cMs;
+        }
+        const parsed = safeParseExamRecord(d.id, data);
+        if (parsed && parsed.id) collected.push(parsed);
+      });
+      if (snap.docs.length < pageSize) {
+        complete = true;
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return {
+      attempts: collected.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+      complete,
+      oldestFetchedMs,
+    };
+  } catch (error) {
+    const info = logFirestoreError(error, OperationType.LIST, 'attempts');
+    return {
+      attempts: collected.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+      complete: false,
+      oldestFetchedMs,
+      error: info.error,
+    };
+  }
+}
+
+export async function fetchActivitiesCreatedRange(
+  afterMs: number,
+  beforeMs: number,
+  pageSize = DEFAULT_ADMIN_PAGE_SIZE,
+  maxPages = 20
+): Promise<{
+  activities: LearningActivity[];
+  complete: boolean;
+  oldestFetchedMs?: number;
+  error?: string;
+}> {
+  const user = auth.currentUser;
+  if (!isTeacherFirebaseUser(user)) {
+    return { activities: [], complete: false, error: 'Chưa xác thực tài khoản giáo viên.' };
+  }
+  const safeAfter = Math.max(0, afterMs);
+  const safeBefore = Math.max(safeAfter, beforeMs);
+  const collected: LearningActivity[] = [];
+  let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+  let oldestFetchedMs: number | undefined;
+  let complete = false;
+
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const q: Query<DocumentData> = cursor
+        ? query(
+            collection(db, 'activities'),
+            where('createdAt', '>=', Timestamp.fromMillis(safeAfter)),
+            where('createdAt', '<=', Timestamp.fromMillis(safeBefore)),
+            orderBy('createdAt', 'desc'),
+            startAfter(cursor),
+            limit(pageSize)
+          )
+        : query(
+            collection(db, 'activities'),
+            where('createdAt', '>=', Timestamp.fromMillis(safeAfter)),
+            where('createdAt', '<=', Timestamp.fromMillis(safeBefore)),
+            orderBy('createdAt', 'desc'),
+            limit(pageSize)
+          );
+      const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+      snap.docs.forEach((d: QueryDocumentSnapshot<DocumentData>) => {
+        const data = d.data();
+        const cMs = extractCreatedAtMs(data);
+        if (cMs > 0 && (oldestFetchedMs === undefined || cMs < oldestFetchedMs)) {
+          oldestFetchedMs = cMs;
+        }
+        const parsed = safeParseLearningActivity(d.id, data);
+        if (parsed && parsed.id) collected.push(parsed);
+      });
+      if (snap.docs.length < pageSize) {
+        complete = true;
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1];
+    }
+    return {
+      activities: collected.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+      complete,
+      oldestFetchedMs,
+    };
+  } catch (error) {
+    const info = logFirestoreError(error, OperationType.LIST, 'activities');
+    return {
+      activities: collected.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)),
+      complete: false,
+      oldestFetchedMs,
+      error: info.error,
+    };
   }
 }

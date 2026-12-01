@@ -537,6 +537,16 @@ export const LearningEngagementPanel: React.FC = () => {
     }
   };
 
+  const handleLoadAllOlderActivities = async () => {
+    setRefreshing(true);
+    try {
+      await apiService.loadAllOlderActivities();
+      setVersion((v) => v + 1);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const handleExportCsv = () => {
     const scopeTitle = selectedLessonObj
       ? `Bài ${selectedLessonObj.number}: ${selectedLessonObj.title}`
@@ -687,23 +697,42 @@ export const LearningEngagementPanel: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-2">
             {apiService.getCloudSyncStatus().hasMoreActivities && (
-              <button
-                type="button"
-                onClick={handleLoadOlderActivities}
-                disabled={refreshing || apiService.getCloudSyncStatus().loadingOlderActivities}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-xs font-bold transition cursor-pointer disabled:opacity-50"
-              >
-                <Clock className="w-3.5 h-3.5" />
-                <span>
-                  {apiService.getCloudSyncStatus().loadingOlderActivities
-                    ? isEn
-                      ? 'Loading older...'
-                      : 'Đang tải...'
-                    : isEn
-                      ? 'Load Older Activities'
-                      : 'Tải thêm hoạt động cũ hơn'}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={handleLoadOlderActivities}
+                  disabled={refreshing || apiService.getCloudSyncStatus().loadingOlderActivities}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-xs font-bold transition cursor-pointer disabled:opacity-50"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>
+                    {apiService.getCloudSyncStatus().loadingOlderActivities
+                      ? isEn
+                        ? 'Loading older...'
+                        : 'Đang tải...'
+                      : isEn
+                        ? 'Load Older Activities'
+                        : 'Tải thêm hoạt động cũ hơn'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLoadAllOlderActivities}
+                  disabled={refreshing || apiService.getCloudSyncStatus().loadingOlderActivities}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-xs transition cursor-pointer disabled:opacity-50"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>
+                    {apiService.getCloudSyncStatus().loadingOlderActivities
+                      ? isEn
+                        ? 'Loading full history...'
+                        : 'Đang tải toàn bộ...'
+                      : isEn
+                        ? 'Load All Activities'
+                        : 'Tải toàn bộ lịch sử'}
+                  </span>
+                </button>
+              </>
             )}
             <button
               type="button"

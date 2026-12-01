@@ -194,12 +194,14 @@ function AppContent() {
     const unsubReconnect = apiService.subscribeCloudReconnect(() => {
       if (currentFbUser && isTeacherFirebaseUser(currentFbUser)) {
         attachCloudListeners(currentFbUser);
+        apiService.resumePendingCloudWork();
       }
     });
 
     const handleOnlineReconnect = () => {
       if (currentFbUser && isTeacherFirebaseUser(currentFbUser)) {
         attachCloudListeners(currentFbUser);
+        apiService.resumePendingCloudWork();
       }
     };
     window.addEventListener('online', handleOnlineReconnect);
@@ -258,6 +260,7 @@ function AppContent() {
         if (!activitiesCooldown) {
           apiService.flushPendingActivities().catch(() => {});
         }
+        apiService.resumePendingCloudWork();
       }
     };
 
